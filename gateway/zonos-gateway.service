@@ -3,7 +3,7 @@ Description=Zonos gateway for the browser extensions (license quota via Rails, s
 After=network-online.target
 
 [Service]
-# ZONOS_ENDPOINT_KEY, RAILS_STUDIO_VOICE_URL, METERING_SHARED_SECRET (mode 600)
+# VAST_API_KEY (scoped: misc), RAILS_STUDIO_VOICE_URL, METERING_SHARED_SECRET (mode 600)
 EnvironmentFile=/opt/zonos-gateway/env
 WorkingDirectory=/opt/zonos-gateway
 ExecStart=/usr/bin/python3 /opt/zonos-gateway/zonos_gateway.py

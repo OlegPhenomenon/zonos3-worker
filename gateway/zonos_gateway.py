@@ -11,7 +11,7 @@ GET /status -> {state: awake|asleep|waking|none, eta_s, gpu}; public, never wake
 Quota: the gateway holds one Rails lease (up to 120 s of audio, 5 min) per license+fingerprint and spends it phrase by
 phrase; a phrase that needs more than the lease has left settles it and opens a new one. A lease idle for 60 s is
 settled with the seconds actually used. The last phrase may overrun its lease by a few seconds; that is forgiven.
-Audio is not stored. Env: ZONOS_ENDPOINT_KEY, RAILS_STUDIO_VOICE_URL, METERING_SHARED_SECRET, [GATEWAY_PORT=8093].
+Audio is not stored. Env: VAST_API_KEY, RAILS_STUDIO_VOICE_URL, METERING_SHARED_SECRET, [GATEWAY_PORT=8093].
 """
 import base64, json, logging, os, threading, time, urllib.request, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -19,8 +19,12 @@ from pathlib import Path
 
 import requests
 
-ENDPOINT, ENDPOINT_ID = 'zonos3-tts', 44925
-KEY = os.environ['ZONOS_ENDPOINT_KEY']
+ENDPOINT = 'zonos3-tts'
+# Scoped account key (Vast `misc` group: serverless endpoints, no instance or billing writes). The endpoint's own key,
+# used for route/workers, is read with it: Vast replaces that key about weekly (the SDK re-reads it every 3 days), and
+# a key copied into env once stopped Natural voice from 2026-11-23 to 2026-11-30.
+ACCOUNT_KEY = os.environ['VAST_API_KEY']
+ENDPOINT_KEY_TTL_S = 6 * 3600
 RAILS = os.environ['RAILS_STUDIO_VOICE_URL'].rstrip('/')    # https://mylittleindiestudio.com/api/internal/studio_voice
 METER_SECRET = os.environ['METERING_SHARED_SECRET']
 PORT = int(os.environ.get('GATEWAY_PORT', '8093'))
@@ -140,10 +144,46 @@ def sweeper() -> None:
 
 
 # ---- Vast -----------------------------------------------------------------------------------------------------------
+_endpoint = {'id': 0, 'key': '', 'at': -1e9}
+_endpoint_lock = threading.Lock()
+
+
+def endpoint(refresh: bool = False) -> tuple[int, str]:
+    """(id, api_key) of ENDPOINT from the account's endpoint list; re-read when stale or rejected."""
+    with _endpoint_lock:
+        age = time.monotonic() - _endpoint['at']
+        # A rejected key is re-read once per burst: the console allows about one request per second.
+        if not _endpoint['key'] or age > ENDPOINT_KEY_TTL_S or (refresh and age > 10):
+            r = requests.get('https://console.vast.ai/api/v0/endptjobs/', params={'client_id': 'me'},
+                             headers={'Authorization': f'Bearer {ACCOUNT_KEY}'}, timeout=30)
+            r.raise_for_status()
+            row = next((e for e in r.json().get('results', []) if e.get('endpoint_name') == ENDPOINT), None)
+            if not row or not row.get('api_key'):
+                raise ValueError(f'Vast endpoint {ENDPOINT} not found')
+            _endpoint.update(id=row['id'], key=row['api_key'], at=time.monotonic())
+        return _endpoint['id'], _endpoint['key']
+
+
+def vast(call) -> object:
+    """call(endpoint_id, endpoint_key) -> JSON answer; an answer rejecting the key re-reads it and retries once."""
+    for attempt in range(2):
+        answer = call(*endpoint(refresh=attempt > 0))
+        if not (isinstance(answer, dict) and 'not found or unauthorized' in str(answer.get('error_msg', ''))):
+            return answer
+    raise ValueError(f'unexpected Vast answer: {str(answer)[:120]}')
+
+
+def route(request_idx: int) -> dict:
+    return vast(lambda _, key: requests.post(
+        'https://run.vast.ai/route/', params={'api_key': key}, headers={'Authorization': f'Bearer {key}'},
+        json={'endpoint': ENDPOINT, 'api_key': key, 'cost': 100, 'request_idx': request_idx, 'replay_timeout': 60.0},
+        timeout=10).json())
+
+
 def worker_status() -> dict:
     """Read-only: get_endpoint_workers does not route a request, so it never wakes a worker."""
-    workers = requests.post('https://run.vast.ai/get_endpoint_workers/', json={'id': ENDPOINT_ID, 'api_key': KEY},
-                            timeout=10).json()
+    workers = vast(lambda eid, key: requests.post('https://run.vast.ai/get_endpoint_workers/',
+                                                  json={'id': eid, 'api_key': key}, timeout=10).json())
     if not isinstance(workers, list):
         raise ValueError(f'unexpected Vast answer: {str(workers)[:120]}')
     if not workers:
@@ -158,9 +198,7 @@ def worker_status() -> dict:
 def synthesize(payload: dict) -> dict:
     t0, idx = time.monotonic(), 0
     while True:  # a sleeping worker answers without a url until it is ready
-        g = requests.post('https://run.vast.ai/route/', params={'api_key': KEY}, headers={'Authorization': f'Bearer {KEY}'},
-                          json={'endpoint': ENDPOINT, 'api_key': KEY, 'cost': 100, 'request_idx': idx, 'replay_timeout': 60.0},
-                          timeout=10).json()
+        g = route(idx)
         idx = g.get('request_idx') or idx
         if g.get('url'):
             break
@@ -169,7 +207,8 @@ def synthesize(payload: dict) -> dict:
         time.sleep(1)
     for attempt in range(2):  # one retry on a worker failure, through a fresh route
         try:
-            r = requests.post(g['url'] + '/tts', params={'api_key': KEY}, headers={'Authorization': f'Bearer {KEY}'},
+            _, key = endpoint()
+            r = requests.post(g['url'] + '/tts', params={'api_key': key}, headers={'Authorization': f'Bearer {key}'},
                               json={'auth_data': g, 'session_id': None, 'payload': payload}, timeout=120, verify=str(CA))
             r.raise_for_status()
             res = r.json()
@@ -177,9 +216,7 @@ def synthesize(payload: dict) -> dict:
         except requests.RequestException:
             if attempt:
                 raise
-            g = requests.post('https://run.vast.ai/route/', params={'api_key': KEY}, headers={'Authorization': f'Bearer {KEY}'},
-                              json={'endpoint': ENDPOINT, 'api_key': KEY, 'cost': 100, 'request_idx': 0, 'replay_timeout': 60.0},
-                              timeout=10).json()
+            g = route(0)
             if not g.get('url'):
                 raise
 
