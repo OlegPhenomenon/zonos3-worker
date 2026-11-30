@@ -48,10 +48,14 @@ if [[ $ENDPOINT_NAME == draft-prep-* || -n ${STUDIO_DRAFT_ORIGIN:-} || $TAG == s
   else
     # Full-dub pool, apart from studio-prep so a full dub never takes a realtime session's worker. Stopped workers with the
     # image pulled wake in ~15-20 s and pay only for disk; the whole-track mix runs its candidate grids on every core.
+    # 30.11, 10:12 standup: Bandit took 42.5 s on an A4000 (32 cores, Japan) and 307.9 s on a 3060 (21 cores, Thailand);
+    # the 74-MB speech stem reached the prod host (Lauterbourg, FR) in 45 s from both. Europe, a stronger Ampere card, fast uplink.
     [[ $TAG =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || die 'invalid image tag'
+    gpu_names='[RTX_3080,RTX_3080_Ti,RTX_3090,RTX_A4000,RTX_A4500,RTX_A5000]'
     cold_workers=${DRAFT_COLD_WORKERS:-2}
-    min_cores=16
-    MAX_DPH="${VAST_MAX_DPH:-0.2}"
+    min_cores=24
+    MAX_DPH="${VAST_MAX_DPH:-0.3}"
+    region="geolocation in ${DRAFT_REGION:-[AT,BE,CH,CZ,DE,DK,FI,FR,GB,IE,IT,LU,NL,NO,PL,SE,SI,SK]} inet_up>=700 "
   fi
 else
   [[ $TAG =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || die 'invalid image tag'
@@ -60,7 +64,7 @@ fi
 # At least 12 CPU cores: the worker also mixes the pieces (the lab's dub_mix.py, up to 3 at once, WPE on 6 processes each); on a
 # 6-core instance a piece's channel estimate took 46 s instead of ~12 s.
 # Mid-range cards only: the separator and the emotion model are small, a bigger card only costs more.
-SEARCH_PARAMS="gpu_name in $gpu_names dph_total<=$MAX_DPH \
+SEARCH_PARAMS="${region:-}gpu_name in $gpu_names dph_total<=$MAX_DPH \
 compute_cap>=860 compute_cap<870 cpu_cores_effective>=$min_cores \
 gpu_ram>=$gpu_ram cpu_ram>=16 inet_down>=500 reliability>=0.98 cuda_max_good>=12.4 num_gpus=1 disk_space>=$DISK_GB storage_cost<=0.3 \
 verified=true rentable=true rented=false"

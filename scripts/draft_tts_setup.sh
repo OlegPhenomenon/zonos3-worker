@@ -20,8 +20,10 @@ MAX_DPH="${VAST_MAX_DPH:-0.15}"
 [[ $MAX_DPH =~ ^[0-9]+([.][0-9]+)?$ ]] || die 'invalid VAST_MAX_DPH'
 [[ $COLD_WORKERS =~ ^[0-9]+$ && $MAX_WORKERS =~ ^[1-9][0-9]*$ ]] || die 'invalid worker counts'
 [[ $ENDPOINT_NAME != "$SOURCE_ENDPOINT" ]] || die 'the full-dub pool must not be zonos3-tts'
-# The same cards as vast_setup.sh (Zonos needs ~3 GB VRAM; sm_86/89 builds).
-SEARCH_PARAMS="gpu_name in [RTX_3060,RTX_3060_Ti,RTX_3070,RTX_3070_Ti,RTX_3080,RTX_3080_Ti,RTX_A4000,RTX_A4500,\
+# The same cards as vast_setup.sh (Zonos needs ~3 GB VRAM; sm_86/89 builds), near the prod host (Lauterbourg, FR): every take is a
+# round trip from it, and on 30.11 the pool woke hosts in Vietnam and Canada.
+SEARCH_PARAMS="geolocation in ${DRAFT_REGION:-[AT,BE,CH,CZ,DE,DK,FI,FR,GB,IE,IT,LU,NL,NO,PL,SE,SI,SK]} \
+gpu_name in [RTX_3060,RTX_3060_Ti,RTX_3070,RTX_3070_Ti,RTX_3080,RTX_3080_Ti,RTX_A4000,RTX_A4500,\
 RTX_A5000,RTX_4060_Ti,RTX_4070,RTX_4070_Ti,RTX_4000Ada,RTX_3090,RTX_4080,RTX_4090] dph_total<=$MAX_DPH \
 compute_cap>=860 compute_cap<900 gpu_ram>=$GPU_RAM_GB inet_down>=500 reliability>=0.98 cuda_max_good>=12.4 num_gpus=1 \
 disk_space>=16 storage_cost<=0.3 verified=true rentable=true rented=false"
