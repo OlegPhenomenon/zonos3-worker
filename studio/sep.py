@@ -105,6 +105,30 @@ class Separator:
         return out[:, pad:pad + n]
 
 
+def part_bounds(n, hop, index, count):
+    """Core and context bounds on the global chunk-hop grid, in 48 kHz samples."""
+    if (type(n) is not int or n < 1 or type(hop) is not int or hop < 1 or
+            CHUNK % hop or type(index) is not int or type(count) is not int or
+            not 1 <= count <= 3 or not 0 <= index < count):
+        raise ValueError('invalid separation partition')
+    hops = (n + hop - 1) // hop
+    if hops < count:
+        raise ValueError('audio too short for partition count')
+    start = (hops * index // count) * hop
+    end = min(n, (hops * (index + 1) // count) * hop)
+    margin = CHUNK
+    return start, end, max(0, start - margin), min(n, end + margin)
+
+
+def separate_part(x, sep, index, count):
+    """Separate one core with full neighbouring chunks, retaining file-edge padding only."""
+    if sep.batch != 2:
+        raise ValueError('partitioned separation requires SEP_BATCH=2')
+    start, end, left, right = part_bounds(x.shape[1], sep.hop, index, count)
+    speech = sep.speech(np.ascontiguousarray(x[:, left:right]))
+    return start, end, speech[:, start - left:end - left]
+
+
 def separate_file(mix_flac, out_dir, sep, subtype='PCM_24'):
     """mix.flac (stereo 48 kHz) -> speech.flac, bg.flac (= mix - speech) of the same length. Returns seconds spent."""
     import soundfile as sf

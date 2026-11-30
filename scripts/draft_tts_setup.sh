@@ -20,13 +20,18 @@ MAX_DPH="${VAST_MAX_DPH:-0.15}"
 [[ $MAX_DPH =~ ^[0-9]+([.][0-9]+)?$ ]] || die 'invalid VAST_MAX_DPH'
 [[ $COLD_WORKERS =~ ^[0-9]+$ && $MAX_WORKERS =~ ^[1-9][0-9]*$ ]] || die 'invalid worker counts'
 [[ $ENDPOINT_NAME != "$SOURCE_ENDPOINT" ]] || die 'the full-dub pool must not be zonos3-tts'
-# The same cards as vast_setup.sh (Zonos needs ~3 GB VRAM; sm_86/89 builds), near the prod host (Lauterbourg, FR): every take is a
-# round trip from it, and on 30.11 the pool woke hosts in Vietnam and Canada.
-SEARCH_PARAMS="geolocation in ${DRAFT_REGION:-[AT,BE,CH,CZ,DE,DK,FI,FR,GB,IE,IT,LU,NL,NO,PL,SE,SI,SK]} \
-gpu_name in [RTX_3060,RTX_3060_Ti,RTX_3070,RTX_3070_Ti,RTX_3080,RTX_3080_Ti,RTX_A4000,RTX_A4500,\
-RTX_A5000,RTX_4060_Ti,RTX_4070,RTX_4070_Ti,RTX_4000Ada,RTX_3090,RTX_4080,RTX_4090] dph_total<=$MAX_DPH \
-compute_cap>=860 compute_cap<900 gpu_ram>=$GPU_RAM_GB inet_down>=500 reliability>=0.98 cuda_max_good>=12.4 num_gpus=1 \
-disk_space>=16 storage_cost<=0.3 verified=true rentable=true rented=false"
+# The same cards as vast_setup.sh (Zonos needs ~3 GB VRAM; sm_86/89 builds, no Blackwell), near the prod host (Lauterbourg,
+# FR): every take is a round trip from it, and on 30.11 the pool woke hosts in Vietnam and Canada. Vast ignored these filters
+# as a query string (it recruited an RTX 5070); as a JSON object they hold.
+REGION_JSON=${DRAFT_REGION_JSON:-'["AT","BE","CH","CZ","DE","DK","FI","FR","GB","IE","IT","LU","NL","NO","PL","SE","SI","SK"]'}
+SEARCH_JSON=$(jq -nc --argjson region "$REGION_JSON" --argjson dph "$MAX_DPH" --argjson ram "$((GPU_RAM_GB * 1000))" '{
+  geolocation: {in: $region},
+  gpu_name: {in: ["RTX 3060","RTX 3060 Ti","RTX 3070","RTX 3070 Ti","RTX 3080","RTX 3080 Ti","RTX A4000","RTX A4500",
+                  "RTX A5000","RTX 4060 Ti","RTX 4070","RTX 4070 Ti","RTX 4000Ada","RTX 3090","RTX 4080","RTX 4090"]},
+  dph_total: {lte: $dph}, compute_cap: {gte: 860, lt: 900}, gpu_ram: {gte: $ram}, inet_down: {gte: 500},
+  reliability: {gte: 0.98}, cuda_max_good: {gte: 12.4}, num_gpus: {eq: 1}, disk_space: {gte: 16}, storage_cost: {lte: 0.3},
+  verified: {eq: true}, rentable: {eq: true}, rented: {eq: false}
+}')
 
 for c in curl jq; do command -v "$c" >/dev/null || die "$c not found"; done
 [ -n "${VAST_API_KEY:-}" ] || die "missing env VAST_API_KEY"
@@ -69,7 +74,7 @@ fi
 echo "endpoint $ENDPOINT_NAME: id $endpoint_id"
 
 workergroup_body() {
-  jq -n --arg name "$ENDPOINT_NAME" --argjson eid "$endpoint_id" --argjson ram "$GPU_RAM_GB" --arg search "$SEARCH_PARAMS" \
+  jq -n --arg name "$ENDPOINT_NAME" --argjson eid "$endpoint_id" --argjson ram "$GPU_RAM_GB" --argjson search "$SEARCH_JSON" \
     --arg la "$LAUNCH_ARGS" '{
     client_id: "me", endpoint_name: $name, endpoint_id: $eid, search_params: $search, gpu_ram: $ram, launch_args: $la
   }'
@@ -83,4 +88,4 @@ else
 fi
 echo "workergroup: id $workergroup_id"
 echo "launch: $LAUNCH_ARGS"
-echo "search: $SEARCH_PARAMS"
+echo "search: $SEARCH_JSON"

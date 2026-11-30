@@ -26,7 +26,7 @@ CACHE_GB=10
 MAX_DPH="${VAST_MAX_DPH:-0.13}"
 [[ $MAX_DPH =~ ^[0-9]+([.][0-9]+)?$ ]] || die 'invalid VAST_MAX_DPH'
 image_ref=$IMAGE:$TAG
-gpu_names='[RTX_3060,RTX_3060_Ti,RTX_3070,RTX_3070_Ti,RTX_A4000]'
+gpu_names='["RTX 3060","RTX 3060 Ti","RTX 3070","RTX 3070 Ti","RTX A4000"]'
 gpu_ram=8
 cold_workers=3
 max_workers=3
@@ -40,7 +40,7 @@ if [[ $ENDPOINT_NAME == draft-prep-* || -n ${STUDIO_DRAFT_ORIGIN:-} || $TAG == s
     # Experimental CUDA fitter: one dedicated worker, nothing kept stopped.
     [[ $TAG =~ ^sha256:[a-f0-9]{64}$ ]] || die 'invalid image digest'
     image_ref=$IMAGE@$TAG
-    gpu_names='[RTX_3090,RTX_A5000,RTX_A6000]'
+    gpu_names='["RTX 3090","RTX A5000","RTX A6000"]'
     gpu_ram=24
     cold_workers=0
     max_workers=1
@@ -51,11 +51,11 @@ if [[ $ENDPOINT_NAME == draft-prep-* || -n ${STUDIO_DRAFT_ORIGIN:-} || $TAG == s
     # 30.11, 10:12 standup: Bandit took 42.5 s on an A4000 (32 cores, Japan) and 307.9 s on a 3060 (21 cores, Thailand);
     # the 74-MB speech stem reached the prod host (Lauterbourg, FR) in 45 s from both. Europe, a stronger Ampere card, fast uplink.
     [[ $TAG =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || die 'invalid image tag'
-    gpu_names='[RTX_3080,RTX_3080_Ti,RTX_3090,RTX_A4000,RTX_A4500,RTX_A5000]'
+    gpu_names='["RTX 3080","RTX 3080 Ti","RTX 3090","RTX A4000","RTX A4500","RTX A5000"]'
     cold_workers=${DRAFT_COLD_WORKERS:-2}
     min_cores=24
     MAX_DPH="${VAST_MAX_DPH:-0.3}"
-    region="geolocation in ${DRAFT_REGION:-[AT,BE,CH,CZ,DE,DK,FI,FR,GB,IE,IT,LU,NL,NO,PL,SE,SI,SK]} inet_up>=700 "
+    region=${DRAFT_REGION_JSON:-'["AT","BE","CH","CZ","DE","DK","FI","FR","GB","IE","IT","LU","NL","NO","PL","SE","SI","SK"]'}
   fi
 else
   [[ $TAG =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || die 'invalid image tag'
@@ -64,11 +64,16 @@ fi
 # At least 12 CPU cores: the worker also mixes the pieces (the lab's dub_mix.py, up to 3 at once, WPE on 6 processes each); on a
 # 6-core instance a piece's channel estimate took 46 s instead of ~12 s.
 # Mid-range cards only: the separator and the emotion model are small, a bigger card only costs more.
-SEARCH_PARAMS="${region:-}gpu_name in $gpu_names dph_total<=$MAX_DPH \
-compute_cap>=860 compute_cap<870 cpu_cores_effective>=$min_cores \
-gpu_ram>=$gpu_ram cpu_ram>=16 inet_down>=500 reliability>=0.98 cuda_max_good>=12.4 num_gpus=1 disk_space>=$DISK_GB storage_cost<=0.3 \
-verified=true rentable=true rented=false"
-source "$(dirname "${BASH_SOURCE[0]}")/vast_machine.sh"
+# Filters go as a JSON object: as a query string Vast ignored them (30.11: an RTX 3060 in Thailand joined draft-prep).
+[[ -z ${VAST_MACHINE_ID:-} || $VAST_MACHINE_ID =~ ^[1-9][0-9]*$ ]] || die 'VAST_MACHINE_ID must be a positive decimal machine ID'
+SEARCH_JSON=$(jq -nc --argjson gpus "$gpu_names" --argjson dph "$MAX_DPH" --argjson cores "$min_cores" \
+  --argjson ram "$((gpu_ram * 1000))" --argjson disk "$DISK_GB" --arg region "${region:-}" --arg machine "${VAST_MACHINE_ID:-}" '{
+  gpu_name: {in: $gpus}, dph_total: {lte: $dph}, compute_cap: {gte: 860, lt: 870}, cpu_cores_effective: {gte: $cores},
+  gpu_ram: {gte: $ram}, cpu_ram: {gte: 16000}, inet_down: {gte: 500}, reliability: {gte: 0.98}, cuda_max_good: {gte: 12.4},
+  num_gpus: {eq: 1}, disk_space: {gte: $disk}, storage_cost: {lte: 0.3}, verified: {eq: true}, rentable: {eq: true},
+  rented: {eq: false}
+} + (if $region == "" then {} else {geolocation: {in: ($region | fromjson)}, inet_up: {gte: 700}} end)
+  + (if $machine == "" then {} else {machine_id: {eq: ($machine | tonumber)}} end)')
 LAUNCH_ARGS="--image $image_ref --env '$worker_env' --disk $DISK_GB --onstart-cmd 'cd /app && exec python3 -u -m studio.vast_worker'"
 if [[ ${2:-} == --print-launch ]]; then printf '%s\n' "$LAUNCH_ARGS"; exit 0; fi
 
@@ -109,7 +114,7 @@ fi
 echo "endpoint $ENDPOINT_NAME: id $endpoint_id"
 
 workergroup_body() {
-  jq -n --arg name "$ENDPOINT_NAME" --argjson eid "$endpoint_id" --argjson ram "$gpu_ram" --arg search "$SEARCH_PARAMS" --arg la "$LAUNCH_ARGS" '{
+  jq -n --arg name "$ENDPOINT_NAME" --argjson eid "$endpoint_id" --argjson ram "$gpu_ram" --argjson search "$SEARCH_JSON" --arg la "$LAUNCH_ARGS" '{
     client_id: "me", endpoint_name: $name, endpoint_id: $eid, search_params: $search, gpu_ram: $ram, launch_args: $la
   }'
 }
@@ -123,4 +128,4 @@ else
 fi
 echo "workergroup: id $workergroup_id"
 echo "launch: $LAUNCH_ARGS"
-echo "search: $SEARCH_PARAMS"
+echo "search: $SEARCH_JSON"

@@ -18,7 +18,7 @@ ready = threading.Event()
 ROUTES = {'/prepare': vw.prepare, '/ser': vw.ser, '/mix_plan': vw.mix_plan, '/mix_piece': vw.mix_piece, '/mix_cue': vw.mix_cue}
 if draft_source.configure(vw):
     ROUTES.update({'/draft_prepare': draft_source.draft_prepare, '/draft_read': draft_source.draft_read,
-                   '/draft_render': draft_render.draft_render})
+                   '/draft_assemble': draft_source.draft_assemble, '/draft_render': draft_render.draft_render})
 
 
 async def ping(_request):

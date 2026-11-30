@@ -22,6 +22,7 @@ _HASH = re.compile(r'[0-9a-f]{32}\Z')
 _PATH = re.compile(r'/studio/internal/audio/[0-9a-f]{32}\Z')
 _QUERY = re.compile(r'exp=[0-9]{1,20}&sig=[0-9a-f]{64}\Z')
 _jobs = {}
+_assemblies = {}
 _worker = None
 _origin = None
 
@@ -104,8 +105,9 @@ def _download(url, path, max_bytes=_MAX_BYTES):
 def _answer(h, directory):
     meta = json.loads((directory / 'prepare.json').read_text())
     return {'audioHash': h, 'durationMs': meta['durationMs'],
-            'bytes': {name: (directory / (name + '.flac')).stat().st_size for name in ('speech', 'bg')},
-            'timings': meta['timings'], 'sha256': meta['sha256']}
+            'bytes': {name: (directory / (name + '.flac')).stat().st_size for name in meta['sha256']},
+            'timings': meta['timings'], 'sha256': meta['sha256'],
+            **({'part': meta['part']} if 'part' in meta else {})}
 
 
 def _sha256(path):
@@ -123,7 +125,16 @@ def workload(p):
     return 1
 
 
-def _prepare(url, h):
+def _asr_stem(directory):
+    result = subprocess.run(
+        ['ffmpeg', '-nostdin', '-v', 'error', '-y', '-i', str(directory / 'speech.flac'),
+         '-ac', '1', '-ar', '16000', '-c:a', 'flac', '-sample_fmt', 's16', str(directory / 'speech_asr.flac')],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=_worker.DOWNLOAD_TIMEOUT_S)
+    if result.returncode:
+        raise _worker.Fail('prepare_failed', 'ASR stem conversion failed')
+
+
+def _prepare(url, h, part=None, asr=False):
     key = 'draft-' + h
     final = _worker.CACHE_DIR / key
     tmp = _worker.CACHE_DIR / (key + '.tmp')
@@ -164,12 +175,25 @@ def _prepare(url, h):
                 from . import sep
                 timings['gpu_wait_s'] = round(time.monotonic() - wait, 2)
                 start_sep = time.monotonic()
-                sep.separate_file(tmp / 'mix.flac', tmp, _worker._sep)
+                if part is None:
+                    sep.separate_file(tmp / 'mix.flac', tmp, _worker._sep)
+                else:
+                    import numpy as np
+                    x, _ = sf.read(str(tmp / 'mix.flac'), dtype='float32', always_2d=True)
+                    x = np.ascontiguousarray(x.T)
+                    begin, end, speech = sep.separate_part(x, _worker._sep, part['index'], part['count'])
+                    for name, samples in (('speech', speech), ('bg', x[:, begin:end] - speech)):
+                        sf.write(str(tmp / (name + '.flac')), np.clip(samples.T, -1, 1), sep.FS, subtype='PCM_24')
+                    part = {**part, 'start': begin, 'end': end, 'total': x.shape[1]}
             timings['separate_s'] = round(time.monotonic() - start_sep, 2)
             (tmp / 'mix.flac').unlink()
-            stems = {name: _sha256(tmp / (name + '.flac')) for name in ('speech', 'bg')}
+            if asr and part is None:
+                _asr_stem(tmp)
+            names = ('speech', 'bg', 'speech_asr') if asr and part is None else ('speech', 'bg')
+            stems = {name: _sha256(tmp / (name + '.flac')) for name in names}
             timings['total_s'] = round(time.monotonic() - start, 2)
-            (tmp / 'prepare.json').write_text(json.dumps({'durationMs': dur, 'timings': timings, 'sha256': stems}))
+            (tmp / 'prepare.json').write_text(json.dumps({'durationMs': dur, 'timings': timings, 'sha256': stems,
+                                                         **({'part': part} if part is not None else {})}))
             if final.exists():
                 shutil.rmtree(final)
             tmp.rename(final)
@@ -189,6 +213,14 @@ async def draft_prepare(**p):
         duration = p.get('durationMs')
         if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not 0 < duration <= _MAX_MS or not math.isfinite(duration):
             raise _worker.Fail('bad_request', 'invalid durationMs')
+        part = p.get('part')
+        if part is not None and (not isinstance(part, dict) or set(part) != {'index', 'count'} or
+                                 type(part['index']) is not int or type(part['count']) is not int or
+                                 not 2 <= part['count'] <= 3 or not 0 <= part['index'] < part['count']):
+            raise _worker.Fail('bad_request', 'invalid part')
+        asr = p.get('asr', False)
+        if type(asr) is not bool:
+            raise _worker.Fail('bad_request', 'invalid asr')
         key = 'draft-' + h
         with _worker.using(key):
             final = _worker.CACHE_DIR / key
@@ -208,10 +240,107 @@ async def draft_prepare(**p):
                             break
             if len(_jobs) >= _MAX_JOBS:
                 raise _worker.Fail('busy', 'draft preparation queue is full')
-            _jobs[h] = asyncio.get_running_loop().run_in_executor(_worker._cpu, _prepare, url, h)
+            _jobs[h] = asyncio.get_running_loop().run_in_executor(_worker._cpu, _prepare, url, h, part, asr)
         return {'audioHash': h, 'pending': True}
     except _worker.Fail as e:
         return _worker.answer_error(e)
+
+def _assemble(h, parts, asr):
+    import soundfile as sf
+    key = 'draft-' + h
+    directory = _worker.CACHE_DIR / key
+    with _worker._prepare_slot, _worker.using(key):
+        meta = json.loads((directory / 'prepare.json').read_text())
+        own = meta.get('part')
+        if own is None:
+            return _answer(h, directory)
+        if own['index'] != 0 or own['count'] != len(parts) + 1:
+            raise _worker.Fail('bad_request', 'invalid home partition')
+        temporary = _worker.CACHE_DIR / (key + '.assemble')
+        backup = _worker.CACHE_DIR / (key + '.assembly-backup')
+        shutil.rmtree(temporary, ignore_errors=True)
+        temporary.mkdir()
+        try:
+            descriptors = [own] + [p['part'] for p in parts]
+            expected = 0
+            for index, part in enumerate(descriptors):
+                if (part.get('index') != index or part.get('count') != len(descriptors) or
+                        part.get('total') != own['total'] or part.get('start') != expected or
+                        type(part.get('end')) is not int or not expected < part['end'] <= own['total']):
+                    raise _worker.Fail('bad_request', 'unaligned partitions')
+                expected = part['end']
+            if expected != own['total']:
+                raise _worker.Fail('bad_request', 'incomplete partitions')
+            for index, part in enumerate(parts, 1):
+                for name in ('speech', 'bg'):
+                    path = temporary / f'{index}-{name}.flac'
+                    _download(part[name]['url'], path, _MAX_BYTES)
+                    if _sha256(path) != part[name]['sha256']:
+                        raise _worker.Fail('bad_request', 'partition fingerprint mismatch')
+            for name in ('speech', 'bg'):
+                target = temporary / (name + '.flac')
+                with sf.SoundFile(str(target), 'w', samplerate=48000, channels=2,
+                                  format='FLAC', subtype='PCM_24') as out:
+                    for index, part in enumerate(descriptors):
+                        path = directory / (name + '.flac') if index == 0 else temporary / f'{index}-{name}.flac'
+                        with sf.SoundFile(str(path)) as src:
+                            if (src.samplerate, src.channels, src.frames, src.subtype) != (
+                                    48000, 2, part['end'] - part['start'], 'PCM_24'):
+                                raise _worker.Fail('bad_request', 'invalid partition audio')
+                            while len(block := src.read(65536, dtype='int32', always_2d=True)):
+                                out.write(block)
+            if asr:
+                _asr_stem(temporary)
+            names = ('speech', 'bg', 'speech_asr') if asr else ('speech', 'bg')
+            meta['sha256'] = {name: _sha256(temporary / (name + '.flac')) for name in names}
+            for index in range(1, len(descriptors)):
+                for name in ('speech', 'bg'):
+                    (temporary / f'{index}-{name}.flac').unlink()
+            meta.pop('part')
+            os.link(directory / 'mix.wav', temporary / 'mix.wav')
+            (temporary / 'prepare.json').write_text(json.dumps(meta))
+            # Never expose a partially concatenated pair of stems as prepared.
+            shutil.rmtree(backup, ignore_errors=True)
+            directory.rename(backup)
+            try:
+                temporary.rename(directory)
+            except BaseException:
+                backup.rename(directory)
+                raise
+            shutil.rmtree(backup, ignore_errors=True)
+            return _answer(h, directory)
+        finally:
+            shutil.rmtree(temporary, ignore_errors=True)
+
+
+async def draft_assemble(**p):
+    try:
+        h = _hash(p)
+        parts = p.get('parts')
+        asr = p.get('asr', False)
+        if not isinstance(parts, list) or not 1 <= len(parts) <= 2 or type(asr) is not bool:
+            raise _worker.Fail('bad_request', 'invalid assembly')
+        for part in parts:
+            if not isinstance(part, dict) or set(part) != {'part', 'speech', 'bg'} or not isinstance(part['part'], dict):
+                raise _worker.Fail('bad_request', 'invalid partition')
+            for name in ('speech', 'bg'):
+                asset = part[name]
+                if (not isinstance(asset, dict) or set(asset) != {'url', 'sha256'} or
+                        not isinstance(asset['sha256'], str) or not re.fullmatch(r'[0-9a-f]{64}', asset['sha256'])):
+                    raise _worker.Fail('bad_request', 'invalid partition asset')
+                _url(asset['url'])
+        job = _assemblies.get(h)
+        if job is not None and job.done():
+            _assemblies.pop(h, None)
+            return job.result()
+        if job is None:
+            if len(_assemblies) >= _MAX_JOBS:
+                raise _worker.Fail('busy', 'draft assembly queue is full')
+            _assemblies[h] = asyncio.get_running_loop().run_in_executor(_worker._cpu, _assemble, h, parts, asr)
+        return {'audioHash': h, 'pending': True}
+    except _worker.Fail as e:
+        return _worker.answer_error(e)
+
 
 
 def _read(h, filename, offset, size):
@@ -232,7 +361,7 @@ async def draft_read(**p):
     try:
         h = _hash(p)
         artifact, offset, size = p.get('artifact'), p.get('offset'), p.get('size')
-        if (artifact not in ('speech', 'bg', 'mix') or type(offset) is not int or offset < 0 or offset > (1 << 63) - 1 or
+        if (artifact not in ('speech', 'bg', 'speech_asr', 'mix') or type(offset) is not int or offset < 0 or offset > (1 << 63) - 1 or
                 type(size) is not int or not 0 < size <= _MAX_READ):
             raise _worker.Fail('bad_request', 'invalid artifact, offset or size')
         if artifact == 'mix':
