@@ -22,6 +22,7 @@ SEARCH_PARAMS="gpu_name in [RTX_3060,RTX_3060_Ti,RTX_3070,RTX_3070_Ti,RTX_3080,R
 RTX_A5000,RTX_4060_Ti,RTX_4070,RTX_4070_Ti,RTX_4000Ada,RTX_3090,RTX_4080,RTX_4090] dph_total<=$MAX_DPH \
 compute_cap>=860 compute_cap<900 gpu_ram>=$GPU_RAM_GB inet_down>=500 reliability>=0.98 cuda_max_good>=12.4 num_gpus=1 \
 disk_space>=$DISK_GB verified=true rentable=true rented=false"
+source "$(dirname "${BASH_SOURCE[0]}")/vast_machine.sh"
 
 die() { printf 'vast_setup.sh: %s\n' "$*" >&2; exit 1; }
 for c in curl jq; do command -v "$c" >/dev/null || die "$c not found"; done

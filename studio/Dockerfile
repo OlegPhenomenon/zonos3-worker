@@ -27,9 +27,16 @@ COPY prune_fatbin.py /src/
 RUN python3 /src/prune_fatbin.py /out/libcublas.so.12 /out/libcublasLt.so.12 /out/libcufft.so.11 /out/libcurand.so.10 \
       /out/libcudnn_adv.so.9 /out/libcudnn_graph.so.9 /out/libcudnn_ops.so.9 /out/libcudnn_heuristic.so.9 \
       /out/libcudnn_engines_precompiled.so.9
+ARG STUDIO_CUDA_FIT=0
+# WPE's complex linear solves (including singular bins) use cuSOLVER.
+RUN --mount=type=bind,from=cuda,source=/usr/local/cuda/targets/x86_64-linux/lib,target=/cuda-libs \
+    if [ "$STUDIO_CUDA_FIT" = 1 ]; then \
+      cp -L /cuda-libs/libcusolver.so.11 /cuda-libs/libcusparse.so.12 /cuda-libs/libnvJitLink.so.12 /out/; \
+    fi
 
 # ---------------------------------------------------------------- Python dependencies (build only)
 FROM ${UBUNTU} AS pydeps
+ARG STUDIO_CUDA_FIT=0
 RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-pip binutils && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt /tmp/requirements.txt
 COPY prune_fatbin.py /src/
@@ -37,10 +44,27 @@ RUN pip3 install --no-cache-dir --target /py -r /tmp/requirements.txt \
  && rm -rf /py/bin /py/onnxruntime/capi/libonnxruntime_providers_tensorrt.so /py/onnxruntime/transformers /py/onnxruntime/tools \
  && find /py -name __pycache__ -prune -exec rm -rf {} + \
  && python3 /src/prune_fatbin.py /py/onnxruntime/capi/libonnxruntime_providers_cuda.so
+# Opt-in image. The runtime wheel supplies NVRTC headers; the worker keeps
+# using the same CUDA 12.8 libraries already copied from the CUDA stage.
+RUN if [ "$STUDIO_CUDA_FIT" = 1 ]; then \
+      pip3 install --no-cache-dir --no-deps --only-binary=:all: --target /py \
+        cupy-cuda12x==13.6.0 fastrlock==0.8.3 nvidia-cuda-runtime-cu12==12.8.90; \
+    fi
+
+# Compile the recurrence from the selected lab ref, not from a second copy.
+COPY lab/ /src/lab/
+RUN mkdir -p /native && if [ -f /src/lab/dynamics_smooth.c ]; then \
+      apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev \
+      && gcc -O3 -std=c11 -fPIC -fno-fast-math -ffp-contract=off -shared \
+         /src/lab/dynamics_smooth.c -o /native/_dynamics_smooth.so \
+      && rm -rf /var/lib/apt/lists/*; \
+    fi
 
 # ---------------------------------------------------------------- image
 FROM ${UBUNTU}
+ARG STUDIO_CUDA_FIT=0
 ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/py
+ENV STUDIO_DRAFT_CUDA_REQUIRED=${STUDIO_CUDA_FIT}
 # The NVIDIA container runtime mounts the driver (libcuda, nvidia-smi) only when asked to.
 ENV NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility
 # Binaries run on older 12.x drivers through CUDA minor-version compatibility; don't let the image refuse them.
@@ -56,6 +80,10 @@ RUN ldconfig
 RUN missing=$(ldd /py/onnxruntime/capi/libonnxruntime_providers_cuda.so | grep 'not found' | grep -v libcuda.so.1); \
     [ -z "$missing" ] || { echo "$missing"; exit 1; }; \
     python3 -c 'import onnxruntime, numpy, scipy, soundfile, nara_wpe, requests, cryptography, vastai.serverless.server.worker'
+RUN if [ "$STUDIO_CUDA_FIT" = 1 ]; then \
+      python3 -c 'import cupy' && \
+      test -z "$(ldd /usr/local/lib/libcusolver.so.11 | grep 'not found' | grep -v libcuda.so.1)"; \
+    fi
 # Bandit v2 speech branch (CC BY-SA 4.0, see NOTICE-BANDIT.txt) and emotion2vec+ large; CI downloads them from release assets
 # into models/.
 COPY NOTICE-BANDIT.txt /app/
@@ -65,10 +93,14 @@ ENV STUDIO_MODEL=/app/models/bandit_speech.onnx E2V_ONNX=/app/models/emotion2vec
 ENV OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=2 MKL_NUM_THREADS=2
 # The lab code, unchanged (LAB_REF: its commit). Build gate: the mix and the emotion model import.
 COPY lab/ /app/lab/
+COPY --from=pydeps /native/ /app/lab/
 ENV STUDIO_LAB=/app/lab
-RUN cd /app/lab && python3 -c 'import mix_clip, dub_mix, channel_match, recording_defects, room_layers, perspective, netflix_channel, emotion_ser' \
+RUN cd /app/lab && python3 -c 'import mix_clip, dub_mix, channel_match, channel_dynamics, recording_defects, room_layers, perspective, netflix_channel, emotion_ser' \
  && cat LAB_REF
-COPY __init__.py sep.py vast_worker.py runpod_lb.py /app/studio/
+RUN if [ "$STUDIO_CUDA_FIT" = 1 ]; then cd /app/lab \
+    && test -s _dynamics_smooth.so && test -s "$STUDIO_MODEL" \
+    && python3 -c 'import cuda_wpe, cuda_fit, cuda_master, mix_full, channel_dynamics; assert channel_dynamics._SMOOTH_NATIVE'; fi
+COPY __init__.py sep.py vast_worker.py runpod_lb.py draft_source.py draft_render.py /app/studio/
 COPY assets/ /app/studio/assets/
 # No argument: the Vast PyWorker; `runpod-lb`: the RunPod load-balancing server (runpod_lb.py, the fallback pool).
 ENTRYPOINT ["/bin/sh","-c","cd /app && if [ \"$0\" = runpod-lb ]; then exec python3 -u -m studio.runpod_lb; else exec python3 -u -m studio.vast_worker; fi"]

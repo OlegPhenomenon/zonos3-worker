@@ -820,7 +820,7 @@ def main():
     bench = BenchmarkConfig(generator=lambda: {'audioUrl': BENCH_URL, 'audioHash': f'bench-{uuid.uuid4().hex[:12]}', 'durationMs': 60000, 'wait': True},
                             runs=2, concurrency=1, do_warmup=False)
     common = dict(is_remote_dispatch=True, allow_parallel_requests=True, max_queue_time=900.0)
-    Worker(WorkerConfig(lifecycle=lifecycle(), handlers=[
+    handlers = [
         HandlerConfig(route='/prepare', remote_function=prepare, benchmark_config=bench,
                       workload_calculator=lambda p: float(p.get('durationMs') or 600000) / 1000, **common),
         HandlerConfig(route='/ser', remote_function=ser,
@@ -828,7 +828,17 @@ def main():
         HandlerConfig(route='/mix_plan', remote_function=mix_plan, workload_calculator=lambda p: UNITS_PER_WORKER_S, **common),
         HandlerConfig(route='/mix_piece', remote_function=mix_piece,
                       workload_calculator=lambda p: UNITS_PER_WORKER_S * float(p.get('frames') or 0) / float(p.get('rate') or 44100), **common),
-        HandlerConfig(route='/mix_cue', remote_function=mix_cue, workload_calculator=lambda p: UNITS_PER_WORKER_S * MIX_CUE_S, **common)])).run()
+        HandlerConfig(route='/mix_cue', remote_function=mix_cue, workload_calculator=lambda p: UNITS_PER_WORKER_S * MIX_CUE_S, **common)]
+    from . import draft_render, draft_source
+    if draft_source.configure(sys.modules[__name__]):
+        handlers.extend([
+            HandlerConfig(route='/draft_prepare', remote_function=draft_source.draft_prepare,
+                          workload_calculator=draft_source.workload, **common),
+            HandlerConfig(route='/draft_read', remote_function=draft_source.draft_read,
+                          workload_calculator=lambda p: 1, **common),
+            HandlerConfig(route='/draft_render', remote_function=draft_render.draft_render,
+                          workload_calculator=lambda p: 1, **common)])
+    Worker(WorkerConfig(lifecycle=lifecycle(), handlers=handlers)).run()
 
 
 if __name__ == '__main__':

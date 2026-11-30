@@ -5,6 +5,10 @@ on:
       lab_ref:
         description: commit or branch of mobile-universal-dubber whose tool/studio_dub_lab goes into the image
         default: studio-worker-lab
+      cuda_fit:
+        description: Build a separate studio-prep image with the draft CUDA fitter
+        type: boolean
+        default: false
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -40,7 +44,14 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/build-push-action@v6
+        id: image
         with:
           context: studio
           push: true
-          tags: ghcr.io/olegphenomenon/zonos3-worker:studio-${{ github.sha }}-lab-${{ steps.lab.outputs.ref }}
+          build-args: STUDIO_CUDA_FIT=${{ inputs.cuda_fit && '1' || '0' }}
+          tags: ghcr.io/olegphenomenon/zonos3-worker:studio-${{ github.sha }}-lab-${{ steps.lab.outputs.ref }}${{ inputs.cuda_fit && '-cuda-fit' || '' }}
+      - name: Record immutable worker image
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          printf 'Worker image: `ghcr.io/olegphenomenon/zonos3-worker@%s`\n' "$DIGEST" >> "$GITHUB_STEP_SUMMARY"

@@ -11,11 +11,14 @@ import logging, os, threading
 
 from aiohttp import web
 
-from . import vast_worker as vw
+from . import draft_render, draft_source, vast_worker as vw
 
 log = logging.getLogger('studio.runpod')
 ready = threading.Event()
 ROUTES = {'/prepare': vw.prepare, '/ser': vw.ser, '/mix_plan': vw.mix_plan, '/mix_piece': vw.mix_piece, '/mix_cue': vw.mix_cue}
+if draft_source.configure(vw):
+    ROUTES.update({'/draft_prepare': draft_source.draft_prepare, '/draft_read': draft_source.draft_read,
+                   '/draft_render': draft_render.draft_render})
 
 
 async def ping(_request):
