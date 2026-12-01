@@ -32,6 +32,10 @@ cold_workers=3
 max_workers=3
 min_cores=12
 worker_env="-p 3000:3000 -e STUDIO_CACHE_GB=$CACHE_GB"
+# Every worker trades stems with the prod host (Lauterbourg, FR); where the users are does not matter (they upload and
+# download once). 01.12: a 34-MB fitted dub took 103 s to reach a far RunPod worker instead of 1-14 s.
+region=${VAST_REGION_JSON:-'["AT","BE","CH","CZ","DE","DK","FI","FR","GB","IE","IT","LU","NL","NO","PL","SE","SI","SK"]'}
+min_up=0
 if [[ $ENDPOINT_NAME == draft-prep-* || -n ${STUDIO_DRAFT_ORIGIN:-} || $TAG == sha256:* ]]; then
   [[ $ENDPOINT_NAME =~ ^draft-prep(-[a-z0-9][a-z0-9-]*)?$ ]] || die 'use a draft-prep endpoint'
   [[ ${STUDIO_DRAFT_ORIGIN:-} =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$ ]] || die 'expected signed media HTTPS origin without a path'
@@ -55,7 +59,8 @@ if [[ $ENDPOINT_NAME == draft-prep-* || -n ${STUDIO_DRAFT_ORIGIN:-} || $TAG == s
     cold_workers=${DRAFT_COLD_WORKERS:-2}
     min_cores=24
     MAX_DPH="${VAST_MAX_DPH:-0.3}"
-    region=${DRAFT_REGION_JSON:-'["AT","BE","CH","CZ","DE","DK","FI","FR","GB","IE","IT","LU","NL","NO","PL","SE","SI","SK"]'}
+    region=${DRAFT_REGION_JSON:-$region}
+    min_up=700
   fi
 else
   [[ $TAG =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || die 'invalid image tag'
@@ -67,12 +72,13 @@ fi
 # Filters go as a JSON object: as a query string Vast ignored them (30.11: an RTX 3060 in Thailand joined draft-prep).
 [[ -z ${VAST_MACHINE_ID:-} || $VAST_MACHINE_ID =~ ^[1-9][0-9]*$ ]] || die 'VAST_MACHINE_ID must be a positive decimal machine ID'
 SEARCH_JSON=$(jq -nc --argjson gpus "$gpu_names" --argjson dph "$MAX_DPH" --argjson cores "$min_cores" \
-  --argjson ram "$((gpu_ram * 1000))" --argjson disk "$DISK_GB" --arg region "${region:-}" --arg machine "${VAST_MACHINE_ID:-}" '{
+  --argjson ram "$((gpu_ram * 1000))" --argjson disk "$DISK_GB" --arg region "${region:-}" --argjson up "$min_up" --arg machine "${VAST_MACHINE_ID:-}" '{
   gpu_name: {in: $gpus}, dph_total: {lte: $dph}, compute_cap: {gte: 860, lt: 870}, cpu_cores_effective: {gte: $cores},
   gpu_ram: {gte: $ram}, cpu_ram: {gte: 16000}, inet_down: {gte: 500}, reliability: {gte: 0.98}, cuda_max_good: {gte: 12.4},
   num_gpus: {eq: 1}, disk_space: {gte: $disk}, storage_cost: {lte: 0.3}, verified: {eq: true}, rentable: {eq: true},
   rented: {eq: false}
-} + (if $region == "" then {} else {geolocation: {in: ($region | fromjson)}, inet_up: {gte: 700}} end)
+} + (if $region == "" then {} else {geolocation: {in: ($region | fromjson)}} end)
+  + (if $up == 0 then {} else {inet_up: {gte: $up}} end)
   + (if $machine == "" then {} else {machine_id: {eq: ($machine | tonumber)}} end)')
 LAUNCH_ARGS="--image $image_ref --env '$worker_env' --disk $DISK_GB --onstart-cmd 'cd /app && exec python3 -u -m studio.vast_worker'"
 if [[ ${2:-} == --print-launch ]]; then printf '%s\n' "$LAUNCH_ARGS"; exit 0; fi
