@@ -172,7 +172,7 @@ def _run_impl(h, render_id, url, queued_at, progress, mix=None):
             raise worker.Fail('draft_missing', 'original stems not on this worker')
         warm_root = directory / 'warm'
         plan_data = directory / 'plan-source/plan/data'
-        if mix == 'lines' and not ((plan_data / 'exp/plan/iso/netflix/plan.json').is_file() and
+        if render_id is not None and mix == 'lines' and not ((plan_data / 'exp/plan/iso/netflix/plan.json').is_file() and
                                    (directory / 'plan-source/plan/identity').is_file()):
             raise worker.Fail('plan_missing', 'reference mix plan is not ready')
         use_cuda = (os.environ.get('STUDIO_DRAFT_FIT_BACKEND') == 'cuda' or
@@ -234,18 +234,28 @@ def _build_plan(h, payload, identity):
             raise worker.Fail('draft_missing', 'original stems not on this worker')
         base = directory / 'plan-source'
         base.mkdir(exist_ok=True)
-        for src, dst in (('mix.wav', 'mix.flac'), ('speech.flac', 'speech.flac'), ('bg.flac', 'bg.flac')):
-            path = base / dst
-            if not path.exists():
-                path.symlink_to(directory / src)
         use_cuda = (os.environ.get('STUDIO_DRAFT_FIT_BACKEND') == 'cuda' or
                     os.environ.get('STUDIO_DRAFT_CANDIDATE_BACKEND') == 'cuda')
+        stems = _source_layout(directory / 'warm', directory).resolve()
+        cache = (directory / 'warm/source-cache').resolve()
+        have_warm = (cache / 'source.json').is_file()
+        workers = max(1, int(os.environ.get('STUDIO_DRAFT_WORKERS') or len(os.sched_getaffinity(0))))
         with worker._gpu if use_cuda else nullcontext():
-            worker.plan_blocking(base, 'plan', None, payload)
+            worker.plan_blocking(base, 'plan', None, payload, workers=workers,
+                                 source_cache=cache if have_warm else None,
+                                 prepared_stems=stems)
         marker = base / 'plan/identity'
         temporary = base / 'plan/identity.tmp'
         temporary.write_text(identity)
         temporary.replace(marker)
+
+
+async def _schedule_plan(h, payload, identity, warm):
+    worker = source._worker
+    with worker.using('draft-' + h):
+        if warm is not None:
+            await asyncio.shield(warm)
+        return await asyncio.get_running_loop().run_in_executor(worker._cpu, _build_plan, h, payload, identity)
 
 
 async def draft_plan(**payload):
@@ -296,7 +306,20 @@ async def draft_plan(**payload):
                 finished.exception()
         if len(_plan_tasks) >= _MAX_PENDING:
             raise worker.Fail('busy', 'draft plan queue is full')
-        future = asyncio.get_running_loop().run_in_executor(worker._cpu, _build_plan, h, payload, identity)
+        warm = _tasks.get((h, None))
+        if warm is None and not (directory / 'warm/source-cache/source.json').is_file():
+            for old, (finished, _) in list(_tasks.items()):
+                if finished.done():
+                    del _tasks[old]
+                    finished.exception()
+            if len(_tasks) >= _MAX_PENDING:
+                raise worker.Fail('busy', 'draft mixer queue is full')
+            progress = _Progress()
+            progress.start('queue')
+            warm_future = asyncio.get_running_loop().run_in_executor(
+                worker._cpu, _run, h, None, None, monotonic(), progress, None)
+            warm = _tasks[(h, None)] = (warm_future, progress)
+        future = asyncio.create_task(_schedule_plan(h, payload, identity, warm[0] if warm else None))
         _plan_tasks[h] = (identity, future)
         return {'pending': True}
     except worker.Fail as exc:

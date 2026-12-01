@@ -449,7 +449,9 @@ def to_wav(src: Path, dst: Path, channels: int, what: str, until_s: float | None
         ['-ac', str(channels), '-ar', '44100', str(dst)], what, 300)
 
 
-def plan_blocking(d: Path, name: str, until_s: float | None, p: dict) -> None:
+def plan_blocking(d: Path, name: str, until_s: float | None, p: dict, *,
+                  source_cache: Path | None = None, prepared_stems: Path | None = None,
+                  workers: int | None = None) -> None:
     with _plan_run:
         tmp = d / f'{name}.tmp'
         shutil.rmtree(tmp, ignore_errors=True)
@@ -458,9 +460,15 @@ def plan_blocking(d: Path, name: str, until_s: float | None, p: dict) -> None:
         t0 = time.time()
         try:
             with using(d.name):
-                to_wav(d / 'mix.flac', clip / 'mix.wav', 2, 'mix_failed', until_s)
-                to_wav(d / 'speech.flac', clip / 'bandit_speech.flac', 2, 'mix_failed', until_s)
-                to_wav(d / 'bg.flac', clip / 'bandit_bg.flac', 2, 'mix_failed', until_s)
+                if prepared_stems is None:
+                    to_wav(d / 'mix.flac', clip / 'mix.wav', 2, 'mix_failed', until_s)
+                    to_wav(d / 'speech.flac', clip / 'bandit_speech.flac', 2, 'mix_failed', until_s)
+                    to_wav(d / 'bg.flac', clip / 'bandit_bg.flac', 2, 'mix_failed', until_s)
+                else:
+                    if until_s is not None:
+                        raise Fail('bad_request', 'prepared draft stems cannot be truncated')
+                    for filename in ('mix.wav', 'bandit_speech.flac', 'bandit_bg.flac'):
+                        (clip / filename).symlink_to(prepared_stems / filename)
                 samples = tmp / 'samples'
                 samples.mkdir()
                 for voice, b64 in p['samples'].items():
@@ -469,8 +477,13 @@ def plan_blocking(d: Path, name: str, until_s: float | None, p: dict) -> None:
                 (tmp / 'rows.json').write_text(json.dumps(p['rows']))
                 (tmp / 'voices.json').write_text(json.dumps(p['voices']))
                 env = {**os.environ, 'LAB_DATA': str(tmp / 'data')}
-                r = subprocess.run(['python3', str(LAB / 'mix_plan.py'), 'build', str(tmp / 'data'), str(tmp / 'rows.json'),
-                                    str(tmp / 'voices.json'), str(samples)], cwd=str(LAB), env=env, capture_output=True, text=True, timeout=1800)
+                cmd = ['python3', str(LAB / 'mix_plan.py'), 'build', str(tmp / 'data'), str(tmp / 'rows.json'),
+                       str(tmp / 'voices.json'), str(samples)]
+                if source_cache is not None:
+                    cmd += ['--cache', str(source_cache)]
+                if workers is not None:
+                    cmd += ['--workers', str(workers)]
+                r = subprocess.run(cmd, cwd=str(LAB), env=env, capture_output=True, text=True, timeout=1800)
                 if r.returncode:
                     raise Fail('mix_failed', r.stderr[-600:])
                 shutil.rmtree(d / name, ignore_errors=True)
