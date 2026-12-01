@@ -34,6 +34,7 @@ class RenderProgressTest(unittest.IsolatedAsyncioTestCase):
         self.origin_patch.start()
         self.addCleanup(self.worker_patch.stop)
         self.addCleanup(self.origin_patch.stop)
+        self.addCleanup(draft_render._plan_tasks.clear)
         self.addCleanup(draft_render._tasks.clear)
 
     async def test_poll_reports_live_and_completed_stages(self):
@@ -113,6 +114,102 @@ class RenderProgressTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(Fail):
                 draft_render._run(self.hash, self.render_id, self.url, draft_render.monotonic(), progress)
         self.assertEqual(progress.snapshot()['queue']['state'], 'failed')
+
+    async def test_reference_plan_polls_same_future_and_rejects_changed_inputs(self):
+        directory = self.root / ('draft-' + self.hash)
+        directory.mkdir()
+        (directory / 'prepare.json').touch()
+        payload = {'audioHash': self.hash, 'rows': [{'start': 0, 'end': 1, 'speaker': 'a'}],
+                   'voices': {'a': 'Kore'}, 'samples': {'Kore': 'd2F2'}}
+        future = asyncio.get_running_loop().create_future()
+        self.worker_patch.stop()
+        worker = types.SimpleNamespace(Fail=Fail, CACHE_DIR=self.root, _cpu=None,
+                                       using=lambda key: nullcontext(),
+                                       answer_error=lambda exc: {'error': exc.code, 'detail': exc.detail})
+        with patch.object(draft_source, '_worker', worker):
+            with patch.object(asyncio.get_running_loop(), 'run_in_executor', return_value=future) as submit:
+                self.assertTrue((await draft_render.draft_plan(**payload))['pending'])
+                self.assertTrue((await draft_render.draft_plan(audioHash=self.hash))['pending'])
+                changed = dict(payload, rows=[{'start': 0, 'end': 2, 'speaker': 'a'}])
+                self.assertEqual((await draft_render.draft_plan(**changed))['error'], 'bad_request')
+                self.assertEqual(submit.call_count, 1)
+                marker = directory / 'plan-source/plan'
+                marker.mkdir(parents=True)
+                (marker / 'identity').write_text(draft_render._plan_tasks[self.hash][0])
+                future.set_result(None)
+                self.assertTrue((await draft_render.draft_plan(audioHash=self.hash))['ready'])
+                self.assertTrue((await draft_render.draft_plan(audioHash=self.hash))['ready'])
+
+    async def test_reference_plan_failure_is_not_reported_ready(self):
+        directory = self.root / ('draft-' + self.hash)
+        directory.mkdir()
+        (directory / 'prepare.json').touch()
+        payload = {'audioHash': self.hash, 'rows': [{'start': 0, 'end': 1, 'speaker': 'a'}],
+                   'voices': {'a': 'Kore'}, 'samples': {'Kore': 'd2F2'}}
+        future = asyncio.get_running_loop().create_future()
+        import hashlib
+        identity = hashlib.sha256(json.dumps([payload['rows'], payload['voices'], payload['samples']],
+                                  sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        draft_render._plan_tasks[self.hash] = (identity, future)
+        future.set_exception(Fail('mix_failed', 'analysis failed'))
+        self.assertEqual((await draft_render.draft_plan(**payload))['error'], 'mix_failed')
+
+    async def test_lines_requires_completed_plan_and_rejects_unknown_mode(self):
+        directory = self.root / ('draft-' + self.hash)
+        directory.mkdir()
+        (directory / 'prepare.json').touch()
+        lab = self.root / 'lab'
+        lab.mkdir()
+        (lab / 'mix_full.py').touch()
+        worker = types.SimpleNamespace(Fail=Fail, CACHE_DIR=self.root, LAB=lab,
+                                       using=lambda key: nullcontext(),
+                                       _mix_slots=types.SimpleNamespace(slot=lambda _: nullcontext()),
+                                       answer_error=lambda exc: {'error': exc.code, 'detail': exc.detail})
+        progress = draft_render._Progress()
+        progress.start('queue')
+        with patch.object(draft_source, '_worker', worker):
+            with self.assertRaises(Fail) as failure:
+                draft_render._run_impl(self.hash, self.render_id, self.url, draft_render.monotonic(),
+                                       progress, 'lines')
+            self.assertEqual(failure.exception.code, 'plan_missing')
+            self.assertEqual((await draft_render.draft_render(**dict(self.payload, mix='unknown')))['error'],
+                             'bad_request')
+
+    async def test_plan_reuses_realtime_builder_and_publishes_last(self):
+        directory = self.root / ('draft-' + self.hash)
+        directory.mkdir()
+        (directory / 'prepare.json').touch()
+        for name in ('mix.wav', 'speech.flac', 'bg.flac'):
+            (directory / name).touch()
+        payload = {'rows': [], 'voices': {}, 'samples': {}}
+
+        def build(base, name, until, actual):
+            self.assertEqual((base / 'mix.flac').resolve(), directory / 'mix.wav')
+            self.assertEqual((base / 'speech.flac').resolve(), directory / 'speech.flac')
+            self.assertEqual((base / 'bg.flac').resolve(), directory / 'bg.flac')
+            self.assertFalse((base / 'plan/identity').exists())
+            self.assertEqual((name, until, actual), ('plan', None, payload))
+            (base / 'plan').mkdir()
+        worker = types.SimpleNamespace(Fail=Fail, CACHE_DIR=self.root,
+                                       using=lambda key: nullcontext(), plan_blocking=build)
+        with patch.object(draft_source, '_worker', worker):
+            draft_render._build_plan(self.hash, payload, 'digest')
+        self.assertEqual((directory / 'plan-source/plan/identity').read_text(), 'digest')
+
+    async def test_lines_mode_is_forwarded_to_background_render(self):
+        directory = self.root / ('draft-' + self.hash)
+        directory.mkdir()
+        (directory / 'prepare.json').touch()
+        worker = types.SimpleNamespace(Fail=Fail, CACHE_DIR=self.root, _cpu=None,
+                                       using=lambda key: nullcontext(),
+                                       answer_error=lambda exc: {'error': exc.code, 'detail': exc.detail})
+        future = asyncio.get_running_loop().create_future()
+        with patch.object(draft_source, '_worker', worker):
+            with patch.object(asyncio.get_running_loop(), 'run_in_executor', return_value=future) as submit:
+                self.assertTrue((await draft_render.draft_render(**dict(self.payload, mix='lines')))['pending'])
+                self.assertEqual(submit.call_args.args[-1], 'lines')
+        future.cancel()
+
 
 
 if __name__ == '__main__':

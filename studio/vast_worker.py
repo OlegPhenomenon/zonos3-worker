@@ -836,6 +836,8 @@ def main():
                           workload_calculator=draft_source.workload, **common),
             HandlerConfig(route='/draft_assemble', remote_function=draft_source.draft_assemble,
                           workload_calculator=lambda p: 1, **common),
+            HandlerConfig(route='/draft_plan', remote_function=draft_render.draft_plan,
+                          workload_calculator=lambda p: 1, **common),
             HandlerConfig(route='/draft_read', remote_function=draft_source.draft_read,
                           workload_calculator=lambda p: 1, **common),
             HandlerConfig(route='/draft_render', remote_function=draft_render.draft_render,

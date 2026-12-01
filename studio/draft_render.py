@@ -1,6 +1,8 @@
 """Mix one fitted professional dub against the Bandit stems on this worker."""
 from contextlib import contextmanager, nullcontext
 import asyncio
+import hashlib
+import re
 import json
 import os
 from pathlib import Path
@@ -15,6 +17,7 @@ import zipfile
 
 from . import draft_source as source
 
+_plan_tasks = {}
 _INPUT_CAPS = {'dub_track.wav': 80 * 1024**2, 'nonverbal.wav': 80 * 1024**2, 'summary.json': 4 * 1024**2}
 _tasks = {}
 _MAX_PENDING = 4
@@ -22,7 +25,7 @@ _MAX_PENDING = 4
 
 class _Progress:
     """A bounded snapshot of this render's stages; no request data is exposed."""
-    _mix_stages = {'channel', 'parallel_analyses', 'rooms', 'defects', 'perspective', 'master'}
+    _mix_stages = {'channel', 'parallel_analyses', 'rooms', 'defects', 'perspective', 'plan_load', 'lines', 'master'}
 
     def __init__(self):
         self._lock = threading.Lock()
@@ -147,15 +150,15 @@ def _unpack(package, iso):
                 shutil.copyfileobj(src, out, 1024 * 1024)
 
 
-def _run(h, render_id, url, queued_at, progress):
+def _run(h, render_id, url, queued_at, progress, mix=None):
     try:
-        return _run_impl(h, render_id, url, queued_at, progress)
+        return _run_impl(h, render_id, url, queued_at, progress, mix)
     except BaseException:
         progress.fail_running()
         raise
 
 
-def _run_impl(h, render_id, url, queued_at, progress):
+def _run_impl(h, render_id, url, queued_at, progress, mix=None):
     worker = source._worker
     key = 'draft-' + h
     directory = worker.CACHE_DIR / key
@@ -168,6 +171,10 @@ def _run_impl(h, render_id, url, queued_at, progress):
         if not (directory / 'prepare.json').is_file():
             raise worker.Fail('draft_missing', 'original stems not on this worker')
         warm_root = directory / 'warm'
+        plan_data = directory / 'plan-source/plan/data'
+        if mix == 'lines' and not ((plan_data / 'exp/plan/iso/netflix/plan.json').is_file() and
+                                   (directory / 'plan-source/plan/identity').is_file()):
+            raise worker.Fail('plan_missing', 'reference mix plan is not ready')
         use_cuda = (os.environ.get('STUDIO_DRAFT_FIT_BACKEND') == 'cuda' or
                     os.environ.get('STUDIO_DRAFT_CANDIDATE_BACKEND') == 'cuda')
         if render_id is None:
@@ -204,7 +211,8 @@ def _run_impl(h, render_id, url, queued_at, progress):
                     progress.finish('fit_gpu_wait')
                     fit_gpu_wait_s = round(monotonic() - started, 3) if use_cuda else 0.0
                     with progress.stage('mix'):
-                        timings = _call(script, folder, 'render', progress=progress)
+                        args = ('--plan-data', str(plan_data)) if mix == 'lines' else ()
+                        timings = _call(script, folder, 'render', *args, progress=progress)
                 timings.update(queue_s=queue_s, input_s=input_s, unpack_s=unpack_s, fit_gpu_wait_s=fit_gpu_wait_s)
                 started = monotonic()
                 stage = folder / 'mix.m4a'
@@ -217,6 +225,86 @@ def _run_impl(h, render_id, url, queued_at, progress):
         return {'ready': True, 'bytes': ready.stat().st_size, 'timings': json.loads(receipt.read_bytes())}
 
 
+def _build_plan(h, payload, identity):
+    worker = source._worker
+    key = 'draft-' + h
+    directory = worker.CACHE_DIR / key
+    with worker.using(key):
+        if not (directory / 'prepare.json').is_file():
+            raise worker.Fail('draft_missing', 'original stems not on this worker')
+        base = directory / 'plan-source'
+        base.mkdir(exist_ok=True)
+        for src, dst in (('mix.wav', 'mix.flac'), ('speech.flac', 'speech.flac'), ('bg.flac', 'bg.flac')):
+            path = base / dst
+            if not path.exists():
+                path.symlink_to(directory / src)
+        use_cuda = (os.environ.get('STUDIO_DRAFT_FIT_BACKEND') == 'cuda' or
+                    os.environ.get('STUDIO_DRAFT_CANDIDATE_BACKEND') == 'cuda')
+        with worker._gpu if use_cuda else nullcontext():
+            worker.plan_blocking(base, 'plan', None, payload)
+        marker = base / 'plan/identity'
+        temporary = base / 'plan/identity.tmp'
+        temporary.write_text(identity)
+        temporary.replace(marker)
+
+
+async def draft_plan(**payload):
+    """Build the realtime reference plan for draft stems once, with pollable errors."""
+    worker = source._worker
+    try:
+        h = source._hash(payload)
+        rows, voices, samples = (payload.get(name) for name in ('rows', 'voices', 'samples'))
+        identity = None
+        if any(name in payload for name in ('rows', 'voices', 'samples')):
+            if (not isinstance(rows, list) or not rows or len(rows) > 10000 or
+                    not isinstance(voices, dict) or not voices or not isinstance(samples, dict) or
+                    not all(isinstance(s, str) and isinstance(v, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,64}', v)
+                            for s, v in voices.items()) or set(voices.values()) != set(samples) or
+                    not all(isinstance(v, str) and len(v) <= 8 * 1024 * 1024 for v in samples.values()) or
+                    not all(isinstance(r, dict) and isinstance(r.get('speaker'), str) and r['speaker'] in voices and
+                            type(r.get('start')) in (int, float) and type(r.get('end')) in (int, float) and
+                            0 <= r['start'] < r['end'] <= 901 for r in rows)):
+                raise worker.Fail('bad_request', 'invalid reference plan inputs')
+            identity = hashlib.sha256(json.dumps([rows, voices, samples], sort_keys=True,
+                                                 separators=(',', ':')).encode()).hexdigest()
+        directory = worker.CACHE_DIR / ('draft-' + h)
+        with worker.using('draft-' + h):
+            if not (directory / 'prepare.json').is_file():
+                raise worker.Fail('draft_missing', 'original stems not on this worker')
+            marker = directory / 'plan-source/plan/identity'
+            if marker.is_file():
+                if identity is not None and marker.read_text() != identity:
+                    raise worker.Fail('bad_request', 'reference plan inputs changed')
+                return {'ready': True}
+        job = _plan_tasks.get(h)
+        if job is not None:
+            old_identity, future = job
+            if identity is not None and identity != old_identity:
+                raise worker.Fail('bad_request', 'reference plan inputs changed')
+            if not future.done():
+                return {'pending': True}
+            del _plan_tasks[h]
+            future.result()
+            if not marker.is_file():
+                raise worker.Fail('mix_failed', 'reference plan was not published')
+            return {'ready': True}
+        if identity is None:
+            raise worker.Fail('plan_missing', 'reference plan has not been started')
+        for old, (_, finished) in list(_plan_tasks.items()):
+            if finished.done():
+                del _plan_tasks[old]
+                finished.exception()
+        if len(_plan_tasks) >= _MAX_PENDING:
+            raise worker.Fail('busy', 'draft plan queue is full')
+        future = asyncio.get_running_loop().run_in_executor(worker._cpu, _build_plan, h, payload, identity)
+        _plan_tasks[h] = (identity, future)
+        return {'pending': True}
+    except worker.Fail as exc:
+        return worker.answer_error(exc)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return worker.answer_error(worker.Fail('mix_failed', 'cannot build reference mix plan'))
+
+
 async def draft_render(**payload):
     worker = source._worker
     progress = None
@@ -224,6 +312,9 @@ async def draft_render(**payload):
         h = source._hash(payload)
         render_id = payload.get('renderId')
         url = payload.get('fittedUrl')
+        mix = payload.get('mix')
+        if mix not in (None, 'lines') or (mix is not None and render_id is None):
+            raise worker.Fail('bad_request', 'invalid draft mix mode')
         if render_id is not None:
             if not isinstance(render_id, str) or not source._HASH.fullmatch(render_id):
                 raise worker.Fail('bad_request', 'invalid render id')
@@ -270,7 +361,7 @@ async def draft_render(**payload):
         progress = _Progress()
         progress.start('queue')
         queued_at = monotonic()
-        future = asyncio.get_running_loop().run_in_executor(worker._cpu, _run, h, render_id, url, queued_at, progress)
+        future = asyncio.get_running_loop().run_in_executor(worker._cpu, _run, h, render_id, url, queued_at, progress, mix)
         _tasks[key] = (future, progress)
         return {'pending': True, 'progress': progress.snapshot()}
     except worker.Fail as exc:
