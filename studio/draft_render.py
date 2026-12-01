@@ -2,6 +2,7 @@
 from contextlib import contextmanager, nullcontext, suppress
 import asyncio
 import hashlib
+import math
 import re
 import json
 import secrets
@@ -103,9 +104,34 @@ class _Progress:
                     for name, (state, start, end) in self._stages.items()}
 
 
+def _cpu_budget():
+    """Processes the mixer may run: the cgroup CPU quota, not the host's CPU list. 01.12, RunPod: affinity showed 120-128
+    host CPUs, the plan forked that many fits on a container quota and its analyses took 142 s instead of 58 s."""
+    explicit = os.environ.get('STUDIO_DRAFT_WORKERS')
+    if explicit:
+        return max(1, int(explicit))
+    cpus = len(os.sched_getaffinity(0))
+    quota = None
+    try:
+        limit, period = Path('/sys/fs/cgroup/cpu.max').read_text().split()[:2]
+        if limit != 'max':
+            quota = int(limit) / int(period)
+    except (OSError, ValueError):
+        try:
+            limit = int(Path('/sys/fs/cgroup/cpu/cpu.cfs_quota_us').read_text())
+            period = int(Path('/sys/fs/cgroup/cpu/cpu.cfs_period_us').read_text())
+            if limit > 0 and period > 0:
+                quota = limit / period
+        except (OSError, ValueError):
+            pass
+    if quota is not None:
+        cpus = min(cpus, max(1, math.ceil(quota)))
+    return max(1, cpus)
+
+
 def _call(script, root, stage, *args, progress=None):
     worker = source._worker
-    workers = max(1, int(os.environ.get('STUDIO_DRAFT_WORKERS') or len(os.sched_getaffinity(0))))
+    workers = _cpu_budget()
     env = {**os.environ, 'LAB_DATA': str(root)}
     env.pop('DRAFT_MIX_PROGRESS', None)
     if progress is not None:
@@ -264,7 +290,7 @@ def _build_plan(h, payload, identity, queued=None, cache_failure=None, cache_att
                     os.environ.get('STUDIO_DRAFT_CANDIDATE_BACKEND') == 'cuda')
         stems = _source_layout(directory / 'warm', directory).resolve()
         cache = (directory / 'warm/source-cache').resolve()
-        workers = max(1, int(os.environ.get('STUDIO_DRAFT_WORKERS') or len(os.sched_getaffinity(0))))
+        workers = _cpu_budget()
         waiting = monotonic()
         with worker._gpu if use_cuda else nullcontext():
             gpu_wait_s = round(monotonic() - waiting, 3) if use_cuda else 0.0
