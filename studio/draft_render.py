@@ -1,9 +1,10 @@
 """Mix one fitted professional dub against the Bandit stems on this worker."""
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 import asyncio
 import hashlib
 import re
 import json
+import secrets
 import os
 from pathlib import Path
 import shutil
@@ -21,16 +22,21 @@ _plan_tasks = {}
 _INPUT_CAPS = {'dub_track.wav': 80 * 1024**2, 'nonverbal.wav': 80 * 1024**2, 'summary.json': 4 * 1024**2}
 _tasks = {}
 _MAX_PENDING = 4
+_WARM_STAGES = ('early_provenance', 'early_me', 'early_decode_stereo', 'early_perspective', 'early_stem_power',
+                'early_decode_speech', 'early_wpe', 'early_save_wpe', 'early_publish_wpe', 'early_decode_bg',
+                'early_bg_power', 'early_decode_mix', 'early_original_lufs', 'early_original_ltas', 'early_publish_final')
 
 
 class _Progress:
     """A bounded snapshot of this render's stages; no request data is exposed."""
-    _mix_stages = {'channel', 'parallel_analyses', 'rooms', 'defects', 'perspective', 'plan_load', 'lines', 'master'}
+    _mix_stages = {'channel', 'parallel_analyses', 'rooms', 'defects', 'perspective', 'plan_load', 'lines', 'master',
+                   'decode', 'reference_track', 'locations', 'wait_wpe', 'wait_me', 'wait_perspective'} | set(_WARM_STAGES)
 
     def __init__(self):
         self._lock = threading.Lock()
         self._stages = {}
         self._path = None
+        self.failure_id = secrets.token_hex(8)
         self.failure_reported = False
 
     def start(self, name):
@@ -104,9 +110,12 @@ def _call(script, root, stage, *args, progress=None):
     env.pop('DRAFT_MIX_PROGRESS', None)
     if progress is not None:
         path = root / 'mix-progress.jsonl'
-        path.touch(mode=0o600)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.close(fd)
         progress.attach(path)
         env['DRAFT_MIX_PROGRESS'] = str(path)
+        if stage == 'prepare':
+            env['DRAFT_WARM_ATTEMPT'] = progress.failure_id
     try:
         result = subprocess.run([sys.executable, str(script), stage, 'draft', str(root / 'source-cache'),
                                  '--workers', str(workers), *args],
@@ -127,7 +136,11 @@ def _source_layout(root, directory):
     for src, dst in (('mix.wav', 'mix.wav'), ('speech.flac', 'bandit_speech.flac'), ('bg.flac', 'bandit_bg.flac')):
         path = clip / dst
         if not path.is_symlink():
-            path.symlink_to(directory / src)
+            try:
+                path.symlink_to(directory / src)
+            except FileExistsError:
+                if not path.is_symlink() or path.resolve() != (directory / src).resolve():
+                    raise
     return clip
 
 
@@ -154,6 +167,12 @@ def _run(h, render_id, url, queued_at, progress, mix=None):
     try:
         return _run_impl(h, render_id, url, queued_at, progress, mix)
     except BaseException:
+        if render_id is None:
+            directory = source._worker.CACHE_DIR / ('draft-' + h)
+            if directory.is_dir():
+                with suppress(OSError):
+                    (directory / 'warm').mkdir(exist_ok=True)
+                    (directory / 'warm' / ('warm-failed-' + progress.failure_id)).touch()
         progress.fail_running()
         raise
 
@@ -178,9 +197,15 @@ def _run_impl(h, render_id, url, queued_at, progress, mix=None):
         use_cuda = (os.environ.get('STUDIO_DRAFT_FIT_BACKEND') == 'cuda' or
                     os.environ.get('STUDIO_DRAFT_CANDIDATE_BACKEND') == 'cuda')
         if render_id is None:
+            warm_started = monotonic()
             clip = _source_layout(warm_root, directory)
+            warm_receipt = warm_root / 'worker-timings.json'
+            warm_receipt.unlink(missing_ok=True)
             with worker._gpu if os.environ.get('STUDIO_DRAFT_FIT_BACKEND') == 'cuda' else nullcontext(), progress.stage('warm'):
-                _call(script, warm_root, 'prepare', '--frames', str(_frames(clip / 'mix.wav', 2)))
+                _call(script, warm_root, 'prepare', '--frames', str(_frames(clip / 'mix.wav', 2)), progress=progress)
+            temporary = warm_root / 'worker-timings.tmp'
+            temporary.write_text(json.dumps({'total_s': round(monotonic() - warm_started, 3), 'queue_s': queue_s}))
+            temporary.replace(warm_receipt)
             return {'ready': True}
         ready = directory / f'{render_id}.m4a'
         receipt = directory / f'{render_id}.json'
@@ -225,7 +250,8 @@ def _run_impl(h, render_id, url, queued_at, progress, mix=None):
         return {'ready': True, 'bytes': ready.stat().st_size, 'timings': json.loads(receipt.read_bytes())}
 
 
-def _build_plan(h, payload, identity):
+def _build_plan(h, payload, identity, queued=None, cache_failure=None, cache_attempt=None):
+    started = monotonic()
     worker = source._worker
     key = 'draft-' + h
     directory = worker.CACHE_DIR / key
@@ -238,12 +264,22 @@ def _build_plan(h, payload, identity):
                     os.environ.get('STUDIO_DRAFT_CANDIDATE_BACKEND') == 'cuda')
         stems = _source_layout(directory / 'warm', directory).resolve()
         cache = (directory / 'warm/source-cache').resolve()
-        have_warm = (cache / 'source.json').is_file()
         workers = max(1, int(os.environ.get('STUDIO_DRAFT_WORKERS') or len(os.sched_getaffinity(0))))
+        waiting = monotonic()
         with worker._gpu if use_cuda else nullcontext():
+            gpu_wait_s = round(monotonic() - waiting, 3) if use_cuda else 0.0
             worker.plan_blocking(base, 'plan', None, payload, workers=workers,
-                                 source_cache=cache if have_warm else None,
-                                 prepared_stems=stems)
+                                 source_cache=cache, prepared_stems=stems, wait_cache=True,
+                                 cache_failure=cache_failure, cache_attempt=cache_attempt)
+        worker_path = base / 'plan/worker-timings.json'
+        try:
+            worker_times = json.loads(worker_path.read_text())
+        except (OSError, ValueError):
+            worker_times = {}
+        worker_times['gpu_wait_s'] = gpu_wait_s
+        worker_times['executor_wait_s'] = round(started - queued, 3) if queued is not None else 0.0
+        worker_times['worker_total_s'] = round(monotonic() - started, 3)
+        worker_path.write_text(json.dumps(worker_times))
         marker = base / 'plan/identity'
         temporary = base / 'plan/identity.tmp'
         temporary.write_text(identity)
@@ -253,9 +289,39 @@ def _build_plan(h, payload, identity):
 async def _schedule_plan(h, payload, identity, warm):
     worker = source._worker
     with worker.using('draft-' + h):
-        if warm is not None:
-            await asyncio.shield(warm)
-        return await asyncio.get_running_loop().run_in_executor(worker._cpu, _build_plan, h, payload, identity)
+        if warm is not None and warm[0].done():
+            warm[0].result()
+        failure = (worker.CACHE_DIR / ('draft-' + h) / 'warm' / ('warm-failed-' + warm[1].failure_id)) if warm else None
+        attempt = warm[1].failure_id if warm else None
+        return await asyncio.get_running_loop().run_in_executor(worker._cpu, _build_plan, h, payload, identity,
+                                                                monotonic(), failure, attempt)
+
+
+
+def _plan_answer(directory):
+    def stages(path):
+        progress = _Progress()
+        progress.attach(path)
+        return progress.snapshot()
+    warm_path = directory / 'warm/mix-progress.jsonl'
+    warm = stages(warm_path)
+    try:
+        warm_receipt = json.loads((directory / 'warm/worker-timings.json').read_text())
+        warm_total = warm_receipt['total_s']
+    except (OSError, ValueError, KeyError, TypeError):
+        warm_receipt, warm_total = {}, None
+    missing_state = ('not_recorded' if not warm_path.is_file() or warm_total is not None or
+                     warm.get('early_publish_final', {}).get('state') == 'done' else 'pending')
+    for name in _WARM_STAGES:
+        warm.setdefault(name, {'state': missing_state, 'elapsed_s': 0})
+    plan_dir = directory / 'plan-source/plan'
+    try:
+        worker = json.loads((plan_dir / 'worker-timings.json').read_text())
+    except (OSError, ValueError):
+        worker = {}
+    return {'ready': True, 'timings': {'warm': warm, 'warm_total_s': warm_total,
+                                      'warm_queue_s': warm_receipt.get('queue_s'),
+                                      'plan': stages(plan_dir / 'plan-progress.jsonl'), 'worker': worker}}
 
 
 async def draft_plan(**payload):
@@ -285,7 +351,7 @@ async def draft_plan(**payload):
             if marker.is_file():
                 if identity is not None and marker.read_text() != identity:
                     raise worker.Fail('bad_request', 'reference plan inputs changed')
-                return {'ready': True}
+                return _plan_answer(directory)
         job = _plan_tasks.get(h)
         if job is not None:
             old_identity, future = job
@@ -297,7 +363,7 @@ async def draft_plan(**payload):
             future.result()
             if not marker.is_file():
                 raise worker.Fail('mix_failed', 'reference plan was not published')
-            return {'ready': True}
+            return _plan_answer(directory)
         if identity is None:
             raise worker.Fail('plan_missing', 'reference plan has not been started')
         for old, (_, finished) in list(_plan_tasks.items()):
@@ -307,7 +373,7 @@ async def draft_plan(**payload):
         if len(_plan_tasks) >= _MAX_PENDING:
             raise worker.Fail('busy', 'draft plan queue is full')
         warm = _tasks.get((h, None))
-        if warm is None and not (directory / 'warm/source-cache/source.json').is_file():
+        if warm is None:
             for old, (finished, _) in list(_tasks.items()):
                 if finished.done():
                     del _tasks[old]
@@ -319,7 +385,7 @@ async def draft_plan(**payload):
             warm_future = asyncio.get_running_loop().run_in_executor(
                 worker._cpu, _run, h, None, None, monotonic(), progress, None)
             warm = _tasks[(h, None)] = (warm_future, progress)
-        future = asyncio.create_task(_schedule_plan(h, payload, identity, warm[0] if warm else None))
+        future = asyncio.create_task(_schedule_plan(h, payload, identity, warm))
         _plan_tasks[h] = (identity, future)
         return {'pending': True}
     except worker.Fail as exc:

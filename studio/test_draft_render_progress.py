@@ -1,9 +1,11 @@
 """Offline tests of the isolated draft render progress protocol."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 import json
 from pathlib import Path
 import tempfile
+import threading
 import types
 import unittest
 from unittest.mock import patch
@@ -115,16 +117,30 @@ class RenderProgressTest(unittest.IsolatedAsyncioTestCase):
                 draft_render._run(self.hash, self.render_id, self.url, draft_render.monotonic(), progress)
         self.assertEqual(progress.snapshot()['queue']['state'], 'failed')
 
+    async def test_warm_failure_publishes_attempt_specific_marker(self):
+        directory = self.root / ('draft-' + self.hash)
+        directory.mkdir()
+        progress = draft_render._Progress()
+        progress.start('queue')
+        with patch.object(draft_render, '_run_impl', side_effect=Fail('mix_failed', 'warm failed')):
+            with self.assertRaises(Fail):
+                draft_render._run(self.hash, None, None, draft_render.monotonic(), progress)
+        self.assertTrue((directory / 'warm' / ('warm-failed-' + progress.failure_id)).is_file())
+
     async def test_reference_plan_polls_same_future_and_rejects_changed_inputs(self):
         directory = self.root / ('draft-' + self.hash)
         directory.mkdir()
         (directory / 'prepare.json').touch()
         cache = directory / 'warm/source-cache'
         cache.mkdir(parents=True)
-        (cache / 'source.json').touch()
+        (cache / 'source.json').write_text(json.dumps({'artifacts': {name: {} for name in
+            ('wpe.npy', 'me.npz', 'perspective.npz', 'stem_power.npy', 'bg_power.npy', 'original_ltas.npy')}}))
         payload = {'audioHash': self.hash, 'rows': [{'start': 0, 'end': 1, 'speaker': 'a'}],
                    'voices': {'a': 'Kore'}, 'samples': {'Kore': 'd2F2'}}
         future = asyncio.get_running_loop().create_future()
+        warm = asyncio.get_running_loop().create_future()
+        warm.set_result({'ready': True})
+        draft_render._tasks[(self.hash, None)] = (warm, draft_render._Progress())
         self.worker_patch.stop()
         worker = types.SimpleNamespace(Fail=Fail, CACHE_DIR=self.root, _cpu=None,
                                        using=lambda key: nullcontext(),
@@ -140,10 +156,29 @@ class RenderProgressTest(unittest.IsolatedAsyncioTestCase):
                 marker = directory / 'plan-source/plan'
                 marker.mkdir(parents=True)
                 (marker / 'identity').write_text(draft_render._plan_tasks[self.hash][0])
+                now = draft_render.monotonic()
+                event = lambda stage: json.dumps({'stage': stage, 'state': 'done', 'started': now - 1, 'at': now}) + '\n'
+                (directory / 'warm/mix-progress.jsonl').write_text(event('early_wpe') + event('early_me'))
+                (marker / 'plan-progress.jsonl').write_text(event('decode') + event('reference_track') +
+                                                           event('channel') + event('rooms') +
+                                                           event('defects') + event('perspective') + event('locations'))
+                (marker / 'worker-timings.json').write_text(json.dumps({'setup_s': 1.0, 'total_s': 2.0}))
                 future.set_result(None)
                 await draft_render._plan_tasks[self.hash][1]
-                self.assertTrue((await draft_render.draft_plan(audioHash=self.hash))['ready'])
-                self.assertTrue((await draft_render.draft_plan(audioHash=self.hash))['ready'])
+                ready = await draft_render.draft_plan(audioHash=self.hash)
+                self.assertTrue(ready['ready'])
+                self.assertEqual(ready['timings']['warm']['early_wpe']['elapsed_s'], 1.0)
+                self.assertEqual(ready['timings']['warm']['early_me']['elapsed_s'], 1.0)
+                self.assertIsNone(ready['timings']['warm_total_s'])
+                self.assertEqual(ready['timings']['warm']['early_bg_power']['state'], 'pending')
+                for stage in ('decode', 'reference_track', 'channel', 'rooms', 'defects', 'perspective', 'locations'):
+                    self.assertEqual(ready['timings']['plan'][stage]['elapsed_s'], 1.0)
+                self.assertEqual(ready['timings']['worker']['setup_s'], 1.0)
+                (directory / 'warm/worker-timings.json').write_text(json.dumps({'total_s': 42.0}))
+                later = await draft_render.draft_plan(audioHash=self.hash)
+                self.assertTrue(later['ready'])
+                self.assertEqual(later['timings']['warm_total_s'], 42.0)
+                self.assertEqual(later['timings']['warm']['early_bg_power']['state'], 'not_recorded')
 
     async def test_reference_plan_failure_is_not_reported_ready(self):
         directory = self.root / ('draft-' + self.hash)
@@ -191,8 +226,9 @@ class RenderProgressTest(unittest.IsolatedAsyncioTestCase):
         cache.mkdir()
         (cache / 'source.json').touch()
         payload = {'rows': [], 'voices': {}, 'samples': {}}
+        failure = directory / 'warm/warm-failed-test'
 
-        def build(base, name, until, actual, *, prepared_stems, source_cache, workers):
+        def build(base, name, until, actual, *, prepared_stems, source_cache, workers, wait_cache, cache_failure, cache_attempt):
             self.assertEqual((prepared_stems / 'mix.wav').resolve(), directory / 'mix.wav')
             self.assertEqual((prepared_stems / 'bandit_speech.flac').resolve(), directory / 'speech.flac')
             self.assertEqual((prepared_stems / 'bandit_bg.flac').resolve(), directory / 'bg.flac')
@@ -200,12 +236,15 @@ class RenderProgressTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(prepared_stems, stems)
             self.assertEqual(source_cache, cache)
             self.assertGreater(workers, 0)
+            self.assertTrue(wait_cache)
+            self.assertEqual(cache_failure, failure)
+            self.assertEqual(cache_attempt, 'attempt123')
             self.assertEqual((name, until, actual), ('plan', None, payload))
             (base / 'plan').mkdir()
         worker = types.SimpleNamespace(Fail=Fail, CACHE_DIR=self.root,
                                        using=lambda key: nullcontext(), plan_blocking=build)
         with patch.object(draft_source, '_worker', worker):
-            draft_render._build_plan(self.hash, payload, 'digest')
+            draft_render._build_plan(self.hash, payload, 'digest', cache_failure=failure, cache_attempt='attempt123')
         self.assertEqual((directory / 'plan-source/plan/identity').read_text(), 'digest')
 
     async def test_warm_and_lines_render_use_the_original_stems(self):
@@ -219,6 +258,23 @@ class RenderProgressTest(unittest.IsolatedAsyncioTestCase):
                                ('bandit_bg.flac', 'bg.flac')):
             self.assertEqual((warm_clip / name).resolve(), directory / original)
             self.assertEqual((warm_clip / name).resolve(), (plan_clip / name).resolve())
+
+    async def test_warm_and_plan_can_create_source_layout_concurrently(self):
+        directory = self.root / ('draft-' + self.hash)
+        directory.mkdir()
+        for name in ('mix.wav', 'speech.flac', 'bg.flac'):
+            (directory / name).touch()
+        barrier = threading.Barrier(2, timeout=5)
+        original = Path.symlink_to
+
+        def link(path, target, *args, **kwargs):
+            if path.name == 'mix.wav':
+                barrier.wait()
+            return original(path, target, *args, **kwargs)
+
+        with patch.object(Path, 'symlink_to', link), ThreadPoolExecutor(max_workers=2) as pool:
+            results = [pool.submit(draft_render._source_layout, directory / 'warm', directory) for _ in range(2)]
+            self.assertEqual(results[0].result(timeout=5), results[1].result(timeout=5))
 
     async def test_plan_without_warm_starts_one_standard_warm(self):
         directory = self.root / ('draft-' + self.hash)
@@ -244,17 +300,18 @@ class RenderProgressTest(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue((await draft_render.draft_plan(**payload))['pending'])
                 self.assertIsNone(calls[0][-1])
                 self.assertTrue((await draft_render.draft_plan(audioHash=self.hash))['pending'])
-                self.assertEqual(len(calls), 1)
-                warm.set_result({'ready': True})
                 await asyncio.wait_for(started.wait(), 1)
+                self.assertFalse(warm.done())
+                self.assertEqual(len(calls), 2)
                 marker = directory / 'plan-source/plan'
                 marker.mkdir(parents=True)
                 (marker / 'identity').write_text(draft_render._plan_tasks[self.hash][0])
                 analysis.set_result(None)
                 await draft_render._plan_tasks[self.hash][1]
+                warm.set_result({'ready': True})
                 self.assertTrue((await draft_render.draft_plan(audioHash=self.hash))['ready'])
 
-    async def test_plan_waits_for_warm_before_scheduling_analysis(self):
+    async def test_plan_starts_analysis_while_warm_is_running(self):
         directory = self.root / ('draft-' + self.hash)
         directory.mkdir()
         (directory / 'prepare.json').touch()
@@ -264,7 +321,8 @@ class RenderProgressTest(unittest.IsolatedAsyncioTestCase):
         warm = loop.create_future()
         analysis = loop.create_future()
         started = asyncio.Event()
-        draft_render._tasks[(self.hash, None)] = (warm, draft_render._Progress())
+        warm_progress = draft_render._Progress()
+        draft_render._tasks[(self.hash, None)] = (warm, warm_progress)
         leases = []
         @contextmanager
         def using(key):
@@ -276,23 +334,26 @@ class RenderProgressTest(unittest.IsolatedAsyncioTestCase):
         worker = types.SimpleNamespace(Fail=Fail, CACHE_DIR=self.root, _cpu=None,
                                        using=using,
                                        answer_error=lambda exc: {'error': exc.code, 'detail': exc.detail})
+        calls = []
         def submit(*args):
+            calls.append(args)
             started.set()
             return analysis
         with patch.object(draft_source, '_worker', worker):
             with patch.object(loop, 'run_in_executor', side_effect=submit):
                 self.assertTrue((await draft_render.draft_plan(**payload))['pending'])
-                await asyncio.sleep(0)
-                self.assertFalse(started.is_set())
-                self.assertEqual(leases, ['draft-' + self.hash])
-                warm.set_result({'ready': True})
                 await asyncio.wait_for(started.wait(), 1)
+                self.assertFalse(warm.done())
+                self.assertEqual(calls[0][-1], warm_progress.failure_id)
+                self.assertEqual(calls[0][-2], directory / 'warm' / ('warm-failed-' + warm_progress.failure_id))
+                self.assertEqual(leases, ['draft-' + self.hash])
                 self.assertTrue((await draft_render.draft_plan(audioHash=self.hash))['pending'])
                 marker = directory / 'plan-source/plan'
                 marker.mkdir(parents=True)
                 (marker / 'identity').write_text(draft_render._plan_tasks[self.hash][0])
                 analysis.set_result(None)
                 await draft_render._plan_tasks[self.hash][1]
+                warm.set_result({'ready': True})
                 self.assertEqual(leases, [])
                 self.assertTrue((await draft_render.draft_plan(audioHash=self.hash))['ready'])
 

@@ -451,13 +451,16 @@ def to_wav(src: Path, dst: Path, channels: int, what: str, until_s: float | None
 
 def plan_blocking(d: Path, name: str, until_s: float | None, p: dict, *,
                   source_cache: Path | None = None, prepared_stems: Path | None = None,
-                  workers: int | None = None) -> None:
+                  workers: int | None = None, wait_cache: bool = False,
+                  cache_failure: Path | None = None, cache_attempt: str | None = None) -> None:
+    queued = time.monotonic()
     with _plan_run:
         tmp = d / f'{name}.tmp'
         shutil.rmtree(tmp, ignore_errors=True)
         clip = tmp / 'data' / 'exp' / 'plan'
         clip.mkdir(parents=True)
         t0 = time.time()
+        started = time.monotonic()
         try:
             with using(d.name):
                 if prepared_stems is None:
@@ -477,15 +480,34 @@ def plan_blocking(d: Path, name: str, until_s: float | None, p: dict, *,
                 (tmp / 'rows.json').write_text(json.dumps(p['rows']))
                 (tmp / 'voices.json').write_text(json.dumps(p['voices']))
                 env = {**os.environ, 'LAB_DATA': str(tmp / 'data')}
+                if source_cache is not None:
+                    events = tmp / 'plan-progress.jsonl'
+                    events.touch(mode=0o600)
+                    env['DRAFT_MIX_PROGRESS'] = str(events)
                 cmd = ['python3', str(LAB / 'mix_plan.py'), 'build', str(tmp / 'data'), str(tmp / 'rows.json'),
                        str(tmp / 'voices.json'), str(samples)]
                 if source_cache is not None:
                     cmd += ['--cache', str(source_cache)]
                 if workers is not None:
                     cmd += ['--workers', str(workers)]
+                if wait_cache:
+                    cmd.append('--wait-cache')
+                if cache_failure is not None:
+                    cmd += ['--cache-failure', str(cache_failure)]
+                if cache_attempt is not None:
+                    cmd += ['--cache-attempt', cache_attempt]
+                setup_s = round(time.monotonic() - started, 3)
                 r = subprocess.run(cmd, cwd=str(LAB), env=env, capture_output=True, text=True, timeout=1800)
                 if r.returncode:
                     raise Fail('mix_failed', r.stderr[-600:])
+                if source_cache is not None:
+                    backend = os.environ.get('STUDIO_DRAFT_FIT_BACKEND', 'cpu')
+                    (tmp / 'worker-timings.json').write_text(json.dumps({
+                        'setup_s': setup_s, 'total_s': round(time.monotonic() - started, 3),
+                        'queue_s': round(started - queued, 3),
+                        'plan_workers': workers, 'affinity_cpus': len(os.sched_getaffinity(0)),
+                        'wpe_workers': 0 if backend == 'cuda' else max(1, min(6, (os.cpu_count() or 2) - 2)),
+                        'wpe_backend': backend}))
                 shutil.rmtree(d / name, ignore_errors=True)
                 tmp.rename(d / name)
             log.info('mix %s %s: %s in %.1f s', name, d.name, r.stdout.strip()[-200:], time.time() - t0)
