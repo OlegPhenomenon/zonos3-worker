@@ -1,5 +1,6 @@
-"""Live-manner voice clips: Achird, Puck, Charon tell a funny story in every Zonos language (slim/voices/<code>/<Voice>.ogg),
-plus Russian female candidates in both manners, live and calm (bank/candidates/ru/<Voice>__<manner>.ogg).
+"""Live-manner bank voices (BANK) tell a funny story in every Zonos language (slim/voices/<code>/<Voice>.ogg),
+plus Russian female candidates in both manners, live and calm (bank/candidates/ru/<Voice>__<manner>.ogg); a bank voice
+that has a Russian live candidate reuses that clip for ru as is.
 
   GCP_CREDENTIALS=sa.json python3 bank/build_live.py
 
@@ -16,7 +17,8 @@ from build_bank import LANGS, ROOT, TEXT_MODEL, TTS_MODEL, creds
 
 REPO = ROOT.parent
 REFS = ROOT / 'refs_live'
-MEN = ['Achird', 'Puck', 'Charon']
+BANK = ['Achird', 'Puck', 'Charon', 'Fenrir', 'Sadachbia', 'Umbriel', 'Orus', 'Zubenelgenubi',
+        'Kore', 'Aoede', 'Despina', 'Zephyr', 'Leda', 'Autonoe', 'Laomedeia', 'Pulcherrima']
 WOMEN = ['Leda', 'Zephyr', 'Laomedeia', 'Erinome', 'Achernar', 'Gacrux', 'Vindemiatrix', 'Sulafat', 'Callirrhoe']
 MIN_S, MAX_S = 9.0, 30.0   # outside: cut off or read the profile aloud, retried
 RU = ('Ой, слушайте, это вообще отдельная история! Короче, звонит мне вчера сосед и говорит: у тебя, кажется, кот на '
@@ -92,9 +94,9 @@ def seconds(wav):
 
 
 def clip(lang, voice, manner, text, wav_path, ogg_path):
-    """-> (name, seconds or None, reason)."""
-    name = f'{lang}/{voice}/{manner}'
-    if not wav_path.exists():
+    """-> (name, seconds or None, reason). An OGG next to a kept WAV is left alone (re-encoding changes its bytes)."""
+    name, new = f'{lang}/{voice}/{manner}', not wav_path.exists()
+    if new:
         prompt, got = PROMPT.format(PROFILES[manner].format(LANGS[lang]), text), []
         for _ in range(3):
             try:
@@ -108,10 +110,11 @@ def clip(lang, voice, manner, text, wav_path, ogg_path):
                 break
         else:
             return name, None, 'length out of 9-30 s in 3 tries: ' + ', '.join(got)
-    ogg_path.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(['ffmpeg', '-y', '-loglevel', 'error', '-i', str(wav_path), '-ac', '1', '-c:a', 'libopus',
-                    '-b:a', '32k', str(ogg_path)], check=True)
-    return name, seconds(wav_path.read_bytes()), ''
+    if new or not ogg_path.exists():
+        ogg_path.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(['ffmpeg', '-y', '-loglevel', 'error', '-i', str(wav_path), '-ac', '1', '-c:a', 'libopus',
+                        '-b:a', '32k', str(ogg_path)], check=True)
+    return name, seconds(wav_path.read_bytes()), 'new' if new else 'kept'
 
 
 def main():
@@ -124,15 +127,22 @@ def main():
     texts_path.write_text(json.dumps({k: texts[k] for k in LANGS}, ensure_ascii=False, indent=1) + '\n')
     calm = json.loads((ROOT / 'texts.json').read_text())
 
-    jobs = [(lang, v, 'live', texts[lang], REFS / lang / f'{v}.wav', REPO / 'slim' / 'voices' / lang / f'{v}.ogg')
-            for lang in LANGS for v in MEN]
+    jobs = []
+    for lang in LANGS:
+        for v in BANK:
+            wav, ogg = REFS / lang / f'{v}.wav', REPO / 'slim' / 'voices' / lang / f'{v}.ogg'
+            cand = ROOT / 'candidates' / lang / f'{v}__live.ogg'
+            if cand.exists():   # ru: reuse the candidate clip byte for byte instead of generating another take
+                wav = REFS / 'candidates' / lang / f'{v}__live.wav'
+                ogg.write_bytes(cand.read_bytes())
+            jobs.append((lang, v, 'live', texts[lang], wav, ogg))
     jobs += [('ru', v, m, texts['ru'] if m == 'live' else calm['ru'], REFS / 'candidates' / 'ru' / f'{v}__{m}.wav',
               ROOT / 'candidates' / 'ru' / f'{v}__{m}.ogg') for v in WOMEN for m in PROFILES]
     done, failed = [], []
     with ThreadPoolExecutor(4) as ex:
         for name, secs, reason in ex.map(lambda j: clip(*j), jobs):
-            print(name, f'{secs:.1f}s' if secs else 'FAILED ' + reason, flush=True)
-            (done if secs else failed).append((name, secs or reason))
+            print(name, f'{secs:.1f}s {reason}' if secs else 'FAILED ' + reason, flush=True)
+            (done if secs else failed).append((name, secs if secs else reason))
     lengths = [s for _, s in done]
     print(f'\nclips {len(done)}/{len(jobs)}, failed {len(failed)}')
     for name, reason in failed:
