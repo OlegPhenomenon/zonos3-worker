@@ -7,3 +7,4 @@ proxy/.token.old-leaked
 # studio image inputs CI fetches: ONNX models (release assets) and the lab code (mobile-universal-dubber)
 studio/models/
 studio/lab/
+bank/refs_live/
