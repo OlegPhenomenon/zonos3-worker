@@ -21,7 +21,7 @@ Request payload (Vast: `{"auth_data": <route answer>, "payload": {...}}`; RunPod
 |---|---|
 | `text` | text to speak; write numbers and abbreviations as words (Zonos normalizes only en/zh/ja/ko/de/es/fr/it/pt) |
 | `language` | Zonos code: `ru`, `en_us`, `de`, `es`, `fr_fr`, `pt_br`, `cmn`, … (`slim/voices/<code>/`) |
-| `voice` | bank voice, see `slim/voices/voices.json` (5 F, 5 M; same names in every language); cloned one-shot from `slim/voices/<code>/<voice>.ogg`, encoded once per worker |
+| `voice` | bank voice, see `slim/voices/voices.json` (same names in every language); cloned one-shot from `slim/voices/<code>/<voice>.ogg`, encoded once per worker. Achird, Puck and Charon are live-manner clips (`bank/build_live.py`), the rest neutral (`bank/build_bank.py`) |
 | `reference_wav_base64` | instead of `voice`: clone a clip. Use a clip in the target language: cross-language clones get an accent and stop early |
 | `seed` | optional |
 | `emotion` | optional: a name (`"happy"`, default dose) or `{name: dose}`. angry 0..6 (default 4), happy 0..6 (4), sad 0..8 (6), calm 0..8 (4), scared 0..14 (12), confused 0..4 (3); `valence`, `arousal` -6..6 (dose required). Doses are raw, clamped to the range; Zyphra's tested ranges are about two thirds of the maximum. Unknown name: error |
